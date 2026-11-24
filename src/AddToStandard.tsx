@@ -137,7 +137,6 @@ export function AddToStandard({
                   {n}
                   {dir ? "/" : ""}
                 </span>
-                {n === "config" && <span className="le-pill idle">file by file</span>}
               </label>
             ))
           )}

@@ -966,6 +966,9 @@ fn shared_items() -> Vec<String> {
     items.extend(live_shared_links());
     let mut seen = std::collections::HashSet::new();
     items.retain(|n| shared_item_ok(n) && seen.insert(n.clone()));
+    // an item inside a listed folder is already part of it
+    let all = items.clone();
+    items.retain(|n| !all.iter().any(|a| n.starts_with(&format!("{a}/"))));
     items
 }
 
@@ -1028,30 +1031,11 @@ fn read_links(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A standard's config/ is linked into an installation's config/ file by file,
-/// so it can share single mod settings and leave everything else alone.
+/// Kept for the Config page's single-file sharing and the link wizard.
 const MERGED: &str = "config";
 
 fn push_entry(entries: &mut Vec<StandardEntry>, rel: String, scope: &str, name: String, path: &Path) {
-    if name == MERGED && path.is_dir() {
-        let mut files = vec![];
-        walk_files(path, &mut files);
-        files.sort();
-        for f in files {
-            let r = slash_path(f.strip_prefix(path).unwrap_or(&f));
-            if valid_rel(&r) {
-                entries.push(StandardEntry {
-                    rel_path: format!("{rel}/{r}"),
-                    scope: scope.into(),
-                    is_dir: false,
-                    missing: false,
-                    name: format!("{MERGED}/{r}"),
-                });
-            }
-        }
-    } else {
-        entries.push(StandardEntry { rel_path: rel, scope: scope.into(), is_dir: path.is_dir(), missing: false, name });
-    }
+    entries.push(StandardEntry { rel_path: rel, scope: scope.into(), is_dir: path.is_dir(), missing: false, name });
 }
 
 /// "fabric/indigo.properties": plain names joined by '/', nothing hidden, no "..".
@@ -1059,9 +1043,9 @@ fn valid_rel(r: &str) -> bool {
     !r.is_empty() && r.split('/').all(valid_name)
 }
 
-/// "options.txt", or any file under config/ like "config/fabric/indigo.properties".
+/// "options.txt", or anything inside a folder like "config/fabric/indigo.properties".
 fn valid_dest(d: &str) -> bool {
-    valid_name(d) || d.strip_prefix("config/").is_some_and(valid_rel)
+    valid_rel(d)
 }
 
 /// Symlinks anywhere under `dir`, without following them.
@@ -1243,37 +1227,34 @@ fn linked_entries(inst: &Path, entries: &[StandardEntry]) -> Vec<String> {
     entries
         .iter()
         // through its own link or a whole linked folder
-        .filter(|e| entry_src(&e.rel_path).is_ok_and(|(src, dest)| link_state(inst, &src, &dest).0.state == "linked"))
+        .filter(|e| entry_src(&e.rel_path).is_ok_and(|(src, dest)| matches!(link_state(inst, &src, &dest).0.state, "linked" | "partial")))
         .map(|e| e.rel_path.clone())
         .collect()
 }
 
-/// The live links from `inst` into standard `std`.
+/// The live links from `inst` into standard `std`, at any depth.
+// ponytail: walks the whole installation; fine for game folders, index if it isn't
 fn links_of(inst: &Path, std: &str) -> Vec<PathBuf> {
+    let mut all = vec![];
+    for (_, p) in visible_children(inst) {
+        if p.is_symlink() {
+            all.push(p);
+        } else if p.is_dir() {
+            links_under(&p, &mut all);
+        }
+    }
     if std == SHARED {
-        let mut links: Vec<PathBuf> = shared_entries()
-            .iter()
-            .filter_map(|e| entry_src(&e.rel_path).ok())
-            .map(|(src, dest)| (inst.join(dest), src))
-            .filter(|(link, src)| links_to(link, src))
-            .map(|(link, _)| link)
-            .collect();
-        // config/ (or a folder in it) linked whole to the Minecraft folder's
-        let mut under = vec![inst.join(MERGED)];
-        links_under(&inst.join(MERGED), &mut under);
-        let mc = mc_dir();
-        links.extend(under.into_iter().filter(|l| l.strip_prefix(inst).is_ok_and(|r| links_to(l, &mc.join(r)))));
-        links.sort();
-        links.dedup();
-        links
+        // a link to the same spot in the Minecraft folder, at or inside an item on Shared's list
+        let (mc, items) = (mc_dir(), shared_items());
+        all.retain(|l| {
+            l.strip_prefix(inst)
+                .is_ok_and(|r| items.iter().any(|n| r.starts_with(n)) && links_to(l, &mc.join(r)))
+        });
     } else {
         let dir = standards_dir().join(std);
-        let mut all: Vec<PathBuf> = visible_children(inst).into_iter().map(|(_, p)| p).collect();
-        if !inst.join(MERGED).is_symlink() {
-            links_under(&inst.join(MERGED), &mut all);
-        }
-        all.into_iter().filter(|p| points_into(p, &dir)).collect()
+        all.retain(|p| points_into(p, &dir));
     }
+    all
 }
 
 /// Symlinks each (source, name) into `inst`, so edits on either side are live.
@@ -1352,16 +1333,6 @@ fn link_standard(
         add_link(&std, &installation)?;
     }
     Ok(blocked)
-}
-
-/// One config folder of a standard, as an installation has it.
-#[derive(Serialize, Debug, PartialEq)]
-struct FolderLink {
-    folder: String,
-    /// the installation's folder is itself one link to the standard's
-    whole: bool,
-    /// what linking it whole would replace, relative to the installation
-    in_way: Vec<String>,
 }
 
 /// The standard's folder holding entries `rels`. For Shared that's the Minecraft
@@ -1448,24 +1419,6 @@ fn link_folder_in(inst: &Path, src: &Path, folder: &str, replace: bool) -> CmdRe
     Ok(way)
 }
 
-/// How each (folder, its entries) stands in an installation. Folders that
-/// can't be linked whole are left out.
-#[tauri::command(async)]
-fn folder_links(name: String, installation: String, folders: Vec<(String, Vec<String>)>) -> CmdResult<Vec<FolderLink>> {
-    let inst = game_dir(Some(&installation))?;
-    Ok(folders
-        .iter()
-        .filter_map(|(folder, rels)| {
-            let src = folder_src(&name, folder, rels).ok()?;
-            Some(FolderLink {
-                whole: links_to(&inst.join(folder), &src),
-                in_way: folder_in_way(&inst, &src, folder),
-                folder: folder.clone(),
-            })
-        })
-        .collect())
-}
-
 /// Links a whole config folder, so new files in it are shared too.
 #[tauri::command(async)]
 fn link_folder(name: String, installation: String, folder: String, rel_paths: Vec<String>, replace: bool) -> CmdResult<Vec<String>> {
@@ -1531,6 +1484,9 @@ struct LinkState {
     state: &'static str,
     /// for "other": the standard it's linked from, when it's one
     from: Option<String>,
+    /// for "partial": the installation's own folder with some of the entry
+    /// linked inside it, those paths relative to the entry
+    parts: Vec<String>,
 }
 
 /// How entry `src` stands in `inst` under `name`, and the link that does (or
@@ -1549,8 +1505,23 @@ fn link_state(inst: &Path, src: &Path, name: &str) -> (LinkState, PathBuf) {
     } else {
         "free"
     };
+    let parts = if state == "own" && src.is_dir() { parts_linked(&dest, src) } else { vec![] };
+    let state = if parts.is_empty() { state } else { "partial" };
     let from = (state == "other").then(|| link_source(&link)).flatten();
-    (LinkState { state, from }, link)
+    (LinkState { state, from, parts }, link)
+}
+
+/// Links inside the real folder `dir` to the same spots inside `src`, relative to `dir`.
+// ponytail: walks the whole folder each time; cache per installation if big saves/ get slow
+fn parts_linked(dir: &Path, src: &Path) -> Vec<String> {
+    let mut links = vec![];
+    links_under(dir, &mut links);
+    let mut out: Vec<String> = links
+        .iter()
+        .filter_map(|l| l.strip_prefix(dir).ok().filter(|r| links_to(l, &src.join(r))).map(slash_path))
+        .collect();
+    out.sort();
+    out
 }
 
 /// The standard a link points into, if any.
@@ -1562,7 +1533,21 @@ fn link_source(link: &Path) -> Option<String> {
     let mc = fs::canonicalize(mc_dir()).ok()?;
     let r = t.strip_prefix(&mc).ok()?;
     let top = r.iter().next()?.to_string_lossy();
-    (shareable(&top) && (r.iter().count() == 1 || top == MERGED)).then(|| SHARED.into())
+    shareable(&top).then(|| SHARED.into())
+}
+
+/// What's inside a folder entry: (name, is a folder), for picking part of it.
+#[tauri::command(async)]
+fn entry_children(name: String, rel: String) -> CmdResult<Vec<(String, bool)>> {
+    let (src, _) = entry_of(&name, &rel)?;
+    Ok(visible_children(&src).into_iter().map(|(n, p)| (n, p.is_dir())).collect())
+}
+
+/// Which of `dests` ("config/sodium.json") the standard has already.
+#[tauri::command(async)]
+fn standard_has(name: String, dests: Vec<String>) -> CmdResult<Vec<String>> {
+    let dir = standard_dir(&name)?;
+    Ok(dests.into_iter().filter(|d| valid_dest(d) && dir.join(d).symlink_metadata().is_ok()).collect())
 }
 
 /// How each entry stands in an installation, in the order asked.
@@ -1589,8 +1574,8 @@ fn share_config(installation: String, standard: String, names: Vec<String>, repl
     Ok(blocked.iter().map(|n| n[MERGED.len() + 1..].to_string()).collect())
 }
 
-/// Puts items into a standard ("journeymap", "options.txt", "config/x.json";
-/// "config" means each of its files). From an installation they move in and
+/// Puts items into a standard ("journeymap", "options.txt", "config/x.json").
+/// From an installation they move in and
 /// are linked back; from the Minecraft folder they're copied (for Shared,
 /// which is that folder, they just join the list). Where the standard already
 /// has one, returns those names and changes nothing unless `replace`
@@ -1606,7 +1591,8 @@ fn add_to_standard(
     let shared = standard == SHARED;
     let std = if shared { mc_dir() } else { standard_dir(&standard)? };
     let here = game_dir(from.as_deref())?;
-    let names = expand_config(&here, &names)?;
+    let mut names: Vec<String> = names.iter().map(|n| n.trim().trim_matches('/').to_string()).collect();
+    names.dedup();
     for n in &names {
         let top = n.split('/').next().unwrap_or_default();
         if !valid_dest(n) || (shared && !shared_item_ok(n)) || (!shared && is_version_name(top)) {
@@ -1632,29 +1618,6 @@ fn add_to_standard(
         add_link(&std, inst)?;
     }
     Ok(blocked)
-}
-
-/// "config" becomes its files, so installations keep their other mod configs.
-fn expand_config(here: &Path, names: &[String]) -> CmdResult<Vec<String>> {
-    let mut out = vec![];
-    for n in names {
-        let n = n.trim().trim_matches('/').to_string();
-        if n != MERGED {
-            out.push(n);
-            continue;
-        }
-        let mut files = vec![];
-        walk_files(&here.join(MERGED), &mut files);
-        files.sort();
-        let own = files.iter().filter(|f| !f.is_symlink() && linked_ancestor(here, f).is_none());
-        let rels: Vec<_> = own.filter_map(|f| f.strip_prefix(here).ok()).map(slash_path).filter(|r| valid_dest(r)).collect();
-        if rels.is_empty() {
-            return Err("no unlinked files in config/".into());
-        }
-        out.extend(rels);
-    }
-    out.dedup();
-    Ok(out)
 }
 
 fn add_linked(inst: &Path, std: &Path, names: &[String], replace: bool, merge: bool, tag: &str) -> CmdResult<Vec<String>> {
@@ -1741,6 +1704,10 @@ fn free_entries(insts: &[PathBuf], pairs: &[(PathBuf, String)], keep: bool) -> C
     for i in insts {
         for (src, dest) in pairs {
             let (state, link) = link_state(i, src, dest);
+            if state.state == "partial" {
+                links.extend(state.parts.iter().map(|p| i.join(dest).join(p)));
+                continue;
+            }
             if state.state != "linked" {
                 continue;
             }
@@ -1779,7 +1746,7 @@ fn remove_from_standard(name: String, rel_paths: Vec<String>, keep: bool) -> Cmd
             }
         }
         let (src, dest) = entry_of(&name, r)?;
-        if !shared && (dest == MERGED || is_version_name(&dest)) {
+        if !shared && is_version_name(&dest) {
             return Err(format!("can't remove all of {dest}"));
         }
         pairs.push((src, dest));
@@ -6358,6 +6325,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_with_some_links_inside_is_partial() {
+        let root = std::env::temp_dir().join(format!("mim-part-{}", uuid::Uuid::new_v4()));
+        let (src, inst) = (root.join("std/config"), root.join("inst"));
+        fs::create_dir_all(src.join("jade")).unwrap();
+        fs::write(src.join("a.json"), "std").unwrap();
+        fs::write(src.join("jade/j.json"), "std").unwrap();
+        fs::create_dir_all(inst.join("config/jade")).unwrap();
+        fs::write(inst.join("config/mine.json"), "mine").unwrap();
+        assert_eq!(link_state(&inst, &src, "config").0.state, "own");
+
+        // one file and one nested file linked: the folder is partly linked
+        let pairs = vec![(src.join("a.json"), "config/a.json".to_string()), (src.join("jade/j.json"), "config/jade/j.json".to_string())];
+        link_entries(&inst, &pairs, false).unwrap();
+        let st = link_state(&inst, &src, "config").0;
+        assert_eq!((st.state, st.parts), ("partial", vec!["a.json".to_string(), "jade/j.json".to_string()]));
+        assert_eq!(link_state(&inst, &src.join("a.json"), "config/a.json").0.state, "linked");
+
+        // dropping the entry drops the links inside, keeping copies and the installation's own file
+        free_entries(&[inst.clone()], &[(src.clone(), "config".to_string())], true).unwrap();
+        assert!(!inst.join("config/a.json").is_symlink() && inst.join("config/a.json").is_file());
+        assert_eq!(fs::read_to_string(inst.join("config/mine.json")).unwrap(), "mine");
+        assert_eq!(link_state(&inst, &src, "config").0.state, "own");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn config_can_be_one_folder_link() {
         let root = std::env::temp_dir().join(format!("mim-whole-{}", uuid::Uuid::new_v4()));
         let (src, a, b) = (root.join("standards/PvP/config"), root.join("a"), root.join("b"));
@@ -6460,7 +6453,7 @@ mod tests {
         assert!(c.join("config/fabric/x.toml").is_symlink());
 
         assert!(share_config_in(&a, &std, &["../x".into()], false).is_err());
-        assert!(valid_dest("config/a/b.json") && !valid_dest("config/../b") && !valid_dest("mods/x"));
+        assert!(valid_dest("config/a/b.json") && !valid_dest("config/../b") && valid_dest("mods/x"));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -7500,7 +7493,8 @@ pub fn run() {
             link_standard,
             unlink_standard,
             link_states,
-            folder_links,
+            entry_children,
+            standard_has,
             link_folder,
             share_config,
             add_to_standard,

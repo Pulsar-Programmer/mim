@@ -512,9 +512,14 @@ function ShareDialog({
   const rels = [...picked];
   const chosen = standards.find((s) => s.name === std);
   // files the standard already has: its copy wins
-  const inWay = rels.filter((r) =>
-    chosen?.entries.some((e) => e.scope === "global" && e.name === `config/${r}`)
-  );
+  const [had, setHad] = useState<string[]>([]);
+  const relsKey = rels.join("\n");
+  useEffect(() => {
+    setHad([]);
+    if (chosen) api.standardHas(chosen.name, rels.map((r) => `config/${r}`)).then(setHad).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chosen?.name, relsKey]);
+  const inWay = rels.filter((r) => had.includes(`config/${r}`));
   const resolved = inWay.flatMap((r) => drafts[r] ?? []);
 
   function commitName() {

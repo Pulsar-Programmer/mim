@@ -79,18 +79,12 @@ export interface Standard {
 
 export interface LinkState {
   /** free: nothing there yet · own: the installation's own copy (linking trashes it) ·
-   * other: a link to somewhere else */
-  state: "linked" | "free" | "own" | "other";
+   * other: a link to somewhere else · partial: its own folder with some of this linked inside */
+  state: "linked" | "free" | "own" | "other" | "partial";
   /** for "other": the standard it's linked from */
   from: string | null;
-}
-
-export interface FolderLink {
-  folder: string;
-  /** the installation's folder is itself one link to the standard's */
-  whole: boolean;
-  /** what linking it whole would replace */
-  in_way: string[];
+  /** for "partial": what's linked inside, relative to the entry */
+  parts: string[];
 }
 
 /** Entries that apply to a game version: global ones plus that version's folder. */
@@ -432,9 +426,10 @@ export const api = {
    * relPaths: just those entries, otherwise all of it */
   unlinkStandard: (name: string, installation: string, keep: boolean, relPaths?: string[]) =>
     invoke<void>("unlink_standard", { name, installation, keep, relPaths }),
-  /** how config folders stand in the installation; ones that can't be linked whole are left out */
-  folderLinks: (name: string, installation: string, folders: [string, string[]][]) =>
-    invoke<FolderLink[]>("folder_links", { name, installation, folders }),
+  /** what's inside a folder entry: [name, is a folder] */
+  entryChildren: (name: string, rel: string) => invoke<[string, boolean][]>("entry_children", { name, rel }),
+  /** which of these paths ("config/x.json") the standard has already */
+  standardHas: (name: string, dests: string[]) => invoke<string[]>("standard_has", { name, dests }),
   /** makes a config folder one link. Returns what's in the way; with !replace nothing changed then. */
   linkFolder: (name: string, installation: string, folder: string, relPaths: string[], replace: boolean) =>
     invoke<string[]>("link_folder", { name, installation, folder, relPaths, replace }),
