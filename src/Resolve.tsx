@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, OptionsSource } from "./api";
-import { compare, mergeText, NBT, sameValue } from "./compare";
+import { compare, Item, itemsOf, mergeText, NBT, sameValue } from "./compare";
 import { plural } from "./LinkEditor";
 import { LineDiff, TEXT } from "./LinkWizard";
 import { Modal } from "./Modal";
@@ -62,15 +62,6 @@ export interface ResolveDraft {
   lists?: [string, [0 | 1, number][]][];
 }
 
-/** One distinct item of a list setting, from either file. */
-interface Item {
-  id: string;
-  value: unknown;
-  from: 0 | 1;
-  at: number;
-  in: [boolean, boolean];
-}
-
 const asList = (v?: string) => {
   try {
     const x = v === undefined ? null : JSON.parse(v);
@@ -88,21 +79,6 @@ function itemLabel(v: unknown) {
     if (name) return String(name);
   }
   return JSON.stringify(v);
-}
-
-/** Every distinct item of two lists: the first's in order, then what only the second has. */
-function itemsOf(key: string, a: unknown[], b: unknown[]): Item[] {
-  const str = a.map((x) => JSON.stringify(x));
-  const out: Item[] = a.map((value, at) => ({ id: "", value, from: 0, at, in: [true, false] }));
-  b.forEach((value, at) => {
-    const i = str.indexOf(JSON.stringify(value));
-    if (i >= 0) out[i].in[1] = true;
-    else {
-      str.push(JSON.stringify(value));
-      out.push({ id: "", value, from: 1, at, in: [false, true] });
-    }
-  });
-  return out.map((it, n) => ({ ...it, id: `${key}#${n}` }));
 }
 
 /** Which file's value a setting takes; null: not set, so it's removed. */
@@ -181,7 +157,9 @@ export function ResolveDialog({
     if (!cmp?.mergeable || !a || !(nbt || a.text.trimStart().startsWith("{"))) return out;
     for (const k of cmp.keys) {
       const [x, y] = [asList(cmp.maps[0].get(k)), asList(cmp.maps[1].get(k))];
-      if (x && y) out.set(k, itemsOf(k, x, y));
+      const items = x && y ? itemsOf(k, x, y) : [];
+      // same items in another order: picked whole, like any other value
+      if (items.some((it) => !it.in[0] || !it.in[1])) out.set(k, items);
     }
     return out;
   }, [cmp, a, nbt]);

@@ -33,6 +33,33 @@ export const sameValue = (a?: string, b?: string) =>
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
+/** JSON with every object's keys sorted, so field order isn't a difference. */
+export const canon = (v: unknown) =>
+  JSON.stringify(v, (_, x) => (isObj(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x));
+
+/** One distinct item of a list setting, from either file. */
+export interface Item {
+  id: string;
+  value: unknown;
+  from: 0 | 1;
+  at: number;
+  in: [boolean, boolean];
+}
+
+/** Every item of two lists: the first's in order, then what only the second has.
+ * Items match whatever their position or field order; each matches at most once. */
+export function itemsOf(key: string, a: unknown[], b: unknown[]): Item[] {
+  const str = a.map(canon);
+  const out: Item[] = a.map((value, at) => ({ id: "", value, from: 0, at, in: [true, false] }));
+  b.forEach((value, at) => {
+    const s = canon(value);
+    const i = str.findIndex((x, j) => x === s && !out[j].in[1]);
+    if (i >= 0) out[i].in[1] = true;
+    else out.push({ id: "", value, from: 1, at, in: [false, true] });
+  });
+  return out.map((it, n) => ({ ...it, id: `${key}#${n}` }));
+}
+
 function parseJson(text: string): Parsed | null {
   let root: unknown;
   try {
@@ -46,7 +73,7 @@ function parseJson(text: string): Parsed | null {
     for (const [k, v] of Object.entries(o)) {
       const p = at ? `${at}.${k}` : k;
       if (isObj(v) && Object.keys(v).length) walk(v, p);
-      else map.set(p, typeof v === "string" ? v : JSON.stringify(v));
+      else map.set(p, typeof v === "string" ? v : canon(v));
     }
   };
   walk(root, "");

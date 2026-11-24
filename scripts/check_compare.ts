@@ -1,6 +1,6 @@
 // Run: bun scripts/check_compare.ts
 import assert from "node:assert";
-import { compare, mergeText, sameValue } from "../src/compare";
+import { compare, itemsOf, mergeText, sameValue } from "../src/compare";
 
 // order, comments, timestamps and number style aren't differences
 assert.equal(compare(["#Mon Jan 1\na=1\nb=2\n", "#Fri Nov 22\nb=2.0\na=1\n"], "x.properties").kind, "same");
@@ -51,6 +51,15 @@ const sc = compare([s1, s2], "m.json");
 const kept = new Map([["servers", [{ ip: "x" }, { ip: "z" }]]]);
 assert.deepEqual(JSON.parse(mergeText([s1, s2], sc, "m.json", 0, {}, new Set(), kept)!).servers, [{ ip: "x" }, { ip: "z" }]);
 assert.equal(compare([s1, s2], "servers.dat").mergeable, false);
+
+// list items match whatever their position or field order
+const X = { ip: "x", name: "X" }, Y = { ip: "y", name: "Y" };
+const shuffled = itemsOf("l", [X, Y], [{ name: "Y", ip: "y" }, { name: "X", ip: "x" }, { ip: "z" }]);
+assert.deepEqual(shuffled.map((it) => [it.from, it.at, it.in]), [[0, 0, [true, true]], [0, 1, [true, true]], [1, 2, [false, true]]]);
+// a repeated item matches once: the second copy is an extra
+assert.deepEqual(itemsOf("l", [X], [X, X]).map((it) => it.in), [[true, true], [false, true]]);
+// field order alone isn't a difference
+assert.equal(compare([`{"l":[{"a":1,"b":2}]}`, `{"l":[{"b":2,"a":1}]}`], "m.json").kind, "same");
 
 // unreadable stays unknown
 assert.equal(compare(["a=1", null], "a.properties").kind, "unknown");
