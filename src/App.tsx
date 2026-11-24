@@ -628,9 +628,10 @@ function NewInstallView({
   // pictures already in use on installations, plus any dropped into a standard
   const images = useMemo(
     () => [
+      // the icon may live only in the launcher profile, so pass the picture itself
       ...installations
-        .filter((i) => i.icon?.startsWith("data:"))
-        .map((i) => ({ path: `${i.path}/.mim/icon.png`, src: i.icon!, label: `from ${i.name}` })),
+        .filter((i, n, all) => i.icon?.startsWith("data:") && all.findIndex((j) => j.icon === i.icon) === n)
+        .map((i) => ({ path: i.icon!, src: i.icon!, label: `from ${i.name}` })),
       ...standards.flatMap((s) =>
         s.images.map((p) => ({
           path: p,

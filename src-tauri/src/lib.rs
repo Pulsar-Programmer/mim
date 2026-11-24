@@ -2091,8 +2091,13 @@ fn adopt_file(standard: String, source: String, dest: String) -> CmdResult<()> {
 // ---------------------------------------------------------------------------
 
 /// A 128px square PNG, the size the launcher shows profile icons at.
+/// A file path, or a picture another installation already uses, passed as its data URL.
 fn icon_png(image_path: &Path) -> CmdResult<Vec<u8>> {
-    let img = image::open(image_path).map_err(err)?;
+    let img = match image_path.to_str().and_then(|s| s.strip_prefix("data:image/png;base64,")) {
+        Some(b64) => image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(b64).map_err(err)?),
+        None => image::open(image_path),
+    }
+    .map_err(err)?;
     let thumb = img.resize_to_fill(128, 128, image::imageops::FilterType::Lanczos3);
     let mut buf = Vec::new();
     thumb
@@ -7198,6 +7203,8 @@ mod tests {
         let icon = list_profiles_in(&mc).unwrap().profiles[0].icon.clone().unwrap();
         assert!(icon.starts_with("data:image/png;base64,"));
         assert_eq!(image::image_dimensions(inst.join(".mim/icon.png")).unwrap(), (128, 128));
+        // reusing another installation's picture passes its data URL, not a file
+        assert_eq!(icon_png(Path::new(&icon)).unwrap(), fs::read(inst.join(".mim/icon.png")).unwrap());
         set_profile_icon_in(&mc, "p", None).unwrap();
         assert!(list_profiles_in(&mc).unwrap().profiles[0].icon.is_none());
         assert!(!inst.join(".mim/icon.png").exists());
