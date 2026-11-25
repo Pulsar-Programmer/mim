@@ -6304,7 +6304,38 @@ mod tests {
     }
 
     // throwaway temp folder, never the real minecraft dir
-        // sets the Minecraft folder: cargo test shared_config -- --ignored
+        // sets the Minecraft folder: cargo test one_shared_world -- --ignored
+    #[test]
+    #[ignore]
+    fn one_shared_world_links_on_its_own() {
+        let root = std::env::temp_dir().join(format!("mim-world-{}", uuid::Uuid::new_v4()));
+        let inst = root.join("installations/A");
+        fs::create_dir_all(root.join("saves/World/region")).unwrap();
+        fs::create_dir_all(root.join("saves/Other")).unwrap();
+        fs::create_dir_all(inst.join("saves/Mine")).unwrap();
+        std::env::set_var(MC_DIR_ENV, &root);
+        let rel = format!("{SHARED}/saves");
+
+        // the folder lists its worlds, and one of them links alone
+        let kids = entry_children(SHARED.into(), rel.clone()).unwrap();
+        assert_eq!(kids, [("Other".to_string(), true), ("World".to_string(), true)]);
+        link_standard(SHARED.into(), "A".into(), vec![format!("{rel}/World")], false).unwrap();
+        assert!(links_to(&inst.join("saves/World"), &root.join("saves/World")));
+        assert!(inst.join("saves/Mine").is_dir() && !inst.join("saves").is_symlink());
+
+        // saves/ is partly linked, and Shared knows the installation uses it
+        let st = link_states(SHARED.into(), "A".into(), vec![rel.clone()]).unwrap().remove(0);
+        assert_eq!((st.state, st.parts), ("partial", vec!["World".to_string()]));
+        assert_eq!(links_of(&inst, SHARED), [inst.join("saves/World")]);
+
+        // unlinking it leaves the installation's own world alone
+        unlink_standard(SHARED.into(), "A".into(), false, Some(vec![format!("{rel}/World")])).unwrap();
+        assert!(!inst.join("saves/World").exists() && inst.join("saves/Mine").is_dir());
+        assert!(root.join("saves/World/region").is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    // sets the Minecraft folder: cargo test shared_config -- --ignored
     #[test]
     #[ignore]
     fn shared_config_can_be_one_folder_link() {
