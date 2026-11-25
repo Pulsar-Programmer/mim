@@ -26,58 +26,119 @@ export interface Comparison {
 /** Binary NBT files, read as JSON. */
 export const NBT = /\.(dat|dat_old|nbt)$/i;
 
-const NUM = /^-?\d+(\.\d+)?$/;
-/** 1 and 1.0 are the same setting. */
+const NUM = /^-?(0|[1-9]\d*)(\.\d+)?$/;
+/** 1 and 1.0 are the same setting; anything else must match exactly. Never
+ * through floats: 64-bit seeds differ past what a JS number holds. */
 export const sameValue = (a?: string, b?: string) =>
-  a === b || (a !== undefined && b !== undefined && NUM.test(a) && NUM.test(b) && +a === +b);
+  a === b ||
+  (a !== undefined && b !== undefined && NUM.test(a) && NUM.test(b) && a.replace(/\.0+$/, "") === b.replace(/\.0+$/, ""));
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
-/** JSON with every object's keys sorted, so field order isn't a difference. */
-export const canon = (v: unknown) =>
-  JSON.stringify(v, (_, x) => (isObj(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x));
+/** Marks a number kept as its own text (see jparse). */
+const MARK = "\u0001";
+const unmark = (json: string) => json.replace(/"\\u0001([-+.\deE]*)"/g, "$1");
+const BOM = /^\uFEFF/;
 
-/** One distinct item of a list setting, from either file. */
-export interface Item {
-  id: string;
-  value: unknown;
-  from: 0 | 1;
-  at: number;
-  in: [boolean, boolean];
+/** JSON.parse that keeps each number's own text, so 1.0 and big ints survive a rewrite. */
+export function jparse(text: string): unknown {
+  return JSON.parse(
+    text.replace(BOM, "").replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, (m) =>
+      m[0] === '"' ? m : `"\\u0001${m}"`
+    )
+  );
 }
 
-/** Every item of two lists: the first's in order, then what only the second has.
- * Items match whatever their position or field order; each matches at most once. */
-export function itemsOf(key: string, a: unknown[], b: unknown[]): Item[] {
-  const str = a.map(canon);
-  const out: Item[] = a.map((value, at) => ({ id: "", value, from: 0, at, in: [true, false] }));
+/** JSON text of a jparse value, numbers as they were. */
+export const jstr = (v: unknown, indent?: string | number) => unmark(JSON.stringify(v, null, indent));
+
+/** A leaf as text: strings as they are, numbers as written, the rest as sorted JSON. */
+export const leafText = (v: unknown) => (typeof v === "string" ? (v.startsWith(MARK) ? v.slice(1) : v) : canon(v));
+
+/** JSON with every object's keys sorted, so field order isn't a difference. */
+export const canon = (v: unknown, indent?: number) =>
+  unmark(
+    JSON.stringify(
+      v,
+      (_, x) => (isObj(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x),
+      indent
+    )
+  );
+
+/** One item of a list setting: its version in each file that has it. */
+export interface Item {
+  id: string;
+  a?: { value: unknown; at: number };
+  b?: { value: unknown; at: number };
+}
+
+/** Fields that name an item: the inventory slot, a server's address, an id. */
+const ID_FIELDS = ["Slot", "ip", "UUID", "id", "Name", "name"];
+
+/** The first field every item has, with no two items sharing a value. */
+function idField(lists: unknown[][]) {
+  return ID_FIELDS.find((f) =>
+    lists.every((l) => {
+      const vals = l.map((x) => (isObj(x) && f in x ? canon(x[f]) : undefined));
+      return vals.every((v) => v !== undefined) && new Set(vals).size === vals.length;
+    })
+  );
+}
+
+/**
+ * Two lists item by item: the first's in order, then what only the second has.
+ * Items match whatever their position or field order (each at most once); an
+ * item edited in one file still matches by its slot/ip/id. Null when the lists
+ * can't be split up (position matters: coordinates, hotbar rows, unnamed NBT
+ * items) or only their order differs.
+ */
+export function itemsOf(key: string, a: unknown[], b: unknown[], dest: string): Item[] | null {
+  const nbt = NBT.test(dest);
+  const all = [...a, ...b];
+  const objects = all.every(isObj);
+  if (/(^|\/)hotbar\.nbt$/i.test(dest) || !(objects || (!nbt && all.every((x) => typeof x === "string")))) return null;
+  const field = objects ? idField([a, b]) : undefined;
+  if (nbt && !field) return null;
+  const out: Item[] = a.map((value, at) => ({ id: "", a: { value, at } }));
+  const exact = new Map<string, number[]>();
+  a.forEach((v, i) => exact.set(canon(v), [...(exact.get(canon(v)) ?? []), i]));
+  const byId = new Map(field ? a.map((v, i) => [canon((v as Record<string, unknown>)[field]), i]) : []);
+  const rest: [unknown, number][] = [];
   b.forEach((value, at) => {
-    const s = canon(value);
-    const i = str.findIndex((x, j) => x === s && !out[j].in[1]);
-    if (i >= 0) out[i].in[1] = true;
-    else out.push({ id: "", value, from: 1, at, in: [false, true] });
+    const i = exact.get(canon(value))?.find((j) => !out[j].b);
+    if (i !== undefined) out[i].b = { value, at };
+    else rest.push([value, at]);
   });
+  for (const [value, at] of rest) {
+    const i = field ? byId.get(canon((value as Record<string, unknown>)[field])) : undefined;
+    if (i !== undefined && !out[i].b) out[i].b = { value, at };
+    else out.push({ id: "", b: { value, at } });
+  }
+  if (out.every((it) => it.a && it.b && canon(it.a.value) === canon(it.b.value))) return null;
   return out.map((it, n) => ({ ...it, id: `${key}#${n}` }));
 }
 
-function parseJson(text: string): Parsed | null {
+/** Null: not JSON. False: JSON, but not comparable as settings. */
+function parseJson(text: string): Parsed | null | false {
   let root: unknown;
   try {
-    root = JSON.parse(text);
+    root = jparse(text);
   } catch {
     return null;
   }
-  if (!isObj(root)) return null;
+  if (!isObj(root)) return false;
   const map = new Map<string, string>();
+  let clash = false;
   const walk = (o: Record<string, unknown>, at: string) => {
     for (const [k, v] of Object.entries(o)) {
       const p = at ? `${at}.${k}` : k;
       if (isObj(v) && Object.keys(v).length) walk(v, p);
-      else map.set(p, typeof v === "string" ? v : canon(v));
+      else if (map.has(p)) clash = true; // {"a":{"b":1},"a.b":2}: two settings, one name
+      else map.set(p, leafText(v));
     }
   };
   walk(root, "");
-  return { map, format: "json" };
+  return clash ? false : { map, format: "json" };
 }
 
 /** Drops a trailing comment, leaving anything inside quotes alone. */
@@ -165,8 +226,13 @@ function parseLines(text: string, dest: string): Parsed | null {
   return { map, format: nested || mark === "//" ? "nested" : "flat" };
 }
 
-const parse = (text: string, dest: string) =>
-  (/\.json$/i.test(dest) || text.trimStart().startsWith("{") ? parseJson(text) : null) ?? parseLines(text, dest);
+const parse = (text: string, dest: string) => {
+  text = text.replace(BOM, "");
+  const json = /\.json$/i.test(dest) || text.trimStart().startsWith("{") ? parseJson(text) : null;
+  return json === false ? null : (json ?? parseLines(text, dest));
+};
+/** Whether a file is compared as JSON (so its lists can be written back item by item). */
+export const isJson = (text: string, dest: string) => parse(text, dest)?.format === "json";
 
 /** options.txt's data version isn't a preference: the highest always wins. */
 const isVersionKey = (k: string, dest: string) => k === "version" && dest === "options.txt";
@@ -225,8 +291,12 @@ export function mergeText(
 ): string | null {
   if (!cmp.mergeable) return null;
   const choose = chooser(cmp.maps, base, picks, dest);
+  // the saved file's BOM, line endings and final newline stay as they were
+  const bom = BOM.test(texts[base]) ? "\uFEFF" : "";
+  const eol = texts[base].includes("\r\n") ? "\r\n" : "\n";
+  texts = texts.map((t) => t.replace(BOM, ""));
   if (parse(texts[base], dest)?.format === "json") {
-    const roots = texts.map((t) => JSON.parse(t) as Record<string, unknown>);
+    const roots = texts.map((t) => jparse(t) as Record<string, unknown>);
     const join = (objs: (Record<string, unknown> | undefined)[], at: string) => {
       const out: Record<string, unknown> = {};
       const names = [...new Set([objs[base], ...objs].flatMap((o) => (o ? Object.keys(o) : [])))];
@@ -234,9 +304,11 @@ export function mergeText(
         const p = at ? `${at}.${n}` : n;
         const vals = objs.map((o) => o?.[n]);
         const present = vals.filter((v) => v !== undefined);
-        if (present.every((v) => isObj(v) && Object.keys(v).length)) {
+        // {} on one side and settings on the other: still one object, merged inside
+        if (present.every(isObj) && present.some((v) => Object.keys(v).length)) {
           const inner = join(vals.map((v) => v as Record<string, unknown> | undefined), p);
-          if (Object.keys(inner).length) out[n] = inner; // empty only if all of it was skipped
+          // empty only if all of it was skipped; an object the saved file had stays
+          if (Object.keys(inner).length || (vals[base] !== undefined && !skip.has(p))) out[n] = inner;
         } else if (lists.has(p)) {
           out[n] = lists.get(p);
         } else if (!skip.has(p)) {
@@ -246,7 +318,8 @@ export function mergeText(
       }
       return out;
     };
-    return JSON.stringify(join(roots, ""), null, 2) + "\n";
+    const indent = /^([ \t]+)\S/m.exec(texts[base])?.[1] ?? "  ";
+    return bom + (jstr(join(roots, ""), indent) + "\n").replace(/\n/g, eol);
   }
   // flat: keep base's lines, swap the picked ones, add what it lacks
   const rawOf = (t: string) => {
@@ -272,5 +345,5 @@ export function mergeText(
   while (out.length && !out[out.length - 1].trim()) out.pop();
   for (const k of new Set(cmp.maps.flatMap((m) => [...m.keys()])))
     if (!seen.has(k) && !skip.has(k)) out.push(raws[choose(k)].get(k)!);
-  return out.join("\n") + "\n";
+  return bom + out.join(eol) + eol;
 }

@@ -2312,10 +2312,15 @@ fn read_config(path: String) -> CmdResult<String> {
         return Err("That file is too big to edit here — reveal it instead".into());
     }
     if is_nbt(&p) {
-        // read-only view: shown as JSON, replaced whole (see write_merged)
-        let (_, buf) = nbt_bytes(&p)?;
-        let v = nbt_root(&buf).ok_or("That file isn't readable NBT")?;
-        return serde_json::to_string_pretty(&v).map_err(err);
+        // read-only view, merged on the real tags (see write_merged)
+        if let Some(v) = nbt_bytes(&p).ok().and_then(|(_, buf)| nbt_view(&buf)) {
+            let json = serde_json::to_string_pretty(&v).map_err(err)?;
+            if json.len() > 8 << 20 {
+                return Err("That file is too big to compare here — reveal it instead".into());
+            }
+            return Ok(json);
+        }
+        // some mods keep plain text in a .dat: read on as text
     }
     let text = fs::read_to_string(&p).map_err(|_| "That file isn't plain text")?;
     if text.contains('\0') {
@@ -2350,13 +2355,18 @@ fn write_merged(
     let p = inside_mc(&path)?;
     let tags = take.is_some() || lists.is_some();
     let text = match from {
-        Some(f) if tags && is_nbt(&p) => nbt_merge(
+        Some(f) if tags && is_nbt(&p) => match nbt_merge(
             &p,
             &inside_mc(&f)?,
             &take.unwrap_or_default(),
             &skip.unwrap_or_default(),
             &lists.unwrap_or_default(),
-        )?,
+        ) {
+            Ok(b) => b,
+            // a .dat that's really text was merged as text in the dialog
+            Err(_) if is_text_config(&p) => text.into_bytes(),
+            Err(e) => return Err(e),
+        },
         Some(f) => fs::read(inside_mc(&f)?).map_err(err)?,
         None if is_text_config(&p) => text.into_bytes(),
         None => return Err("MIM only edits existing text config files".into()),
@@ -2902,7 +2912,98 @@ fn be<const N: usize>(r: &mut &[u8]) -> Option<[u8; N]> {
 
 fn nbt_str(r: &mut &[u8]) -> Option<String> {
     let n = u16::from_be_bytes(be(r)?) as usize;
-    Some(String::from_utf8_lossy(take(r, n)?).into())
+    Some(mutf8(take(r, n)?))
+}
+
+/// Java's "modified UTF-8": plain UTF-8 except NUL is C0 80 and characters past
+/// U+FFFF are two 3-byte surrogates. Plain UTF-8 (older MIM writes) still reads.
+fn mutf8(b: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.into();
+    }
+    let mut u = vec![];
+    let mut i = 0;
+    let at = |j: usize| b.get(j).map_or(0, |x| (x & 0x3F) as u16);
+    while i < b.len() {
+        let c = b[i];
+        let (v, n) = if c < 0x80 {
+            (c as u16, 1)
+        } else if c & 0xE0 == 0xC0 {
+            (((c & 0x1F) as u16) << 6 | at(i + 1), 2)
+        } else if c & 0xF0 == 0xE0 {
+            (((c & 0x0F) as u16) << 12 | at(i + 1) << 6 | at(i + 2), 3)
+        } else {
+            (0xFFFD, 1)
+        };
+        u.push(v);
+        i += n;
+    }
+    String::from_utf16_lossy(&u)
+}
+
+/// One tag as JSON for comparing, typed the way Minecraft writes SNBT ("1b",
+/// "2s", "3L", "0.5f", "1.0d", "[I; 1, 2]") so no two different values look
+/// alike. Ints stay numbers; arrays are one value, like any number.
+fn nbt_show(t: u8, r: &mut &[u8], depth: u8) -> Option<Value> {
+    if depth > 64 {
+        return None;
+    }
+    Some(match t {
+        1 => json!(format!("{}b", i8::from_be_bytes(be(r)?))),
+        2 => json!(format!("{}s", i16::from_be_bytes(be(r)?))),
+        3 => json!(i32::from_be_bytes(be(r)?)),
+        4 => json!(format!("{}L", i64::from_be_bytes(be(r)?))),
+        5 => json!(format!("{:?}f", f32::from_be_bytes(be(r)?))),
+        6 => json!(format!("{:?}d", f64::from_be_bytes(be(r)?))),
+        7 | 11 | 12 => {
+            let n = i32::from_be_bytes(be(r)?).max(0) as usize;
+            let w = [1, 4, 8][(t == 11) as usize + 2 * (t == 12) as usize];
+            let raw = take(r, n.checked_mul(w)?)?;
+            let items: Vec<String> = raw
+                .chunks(w)
+                .map(|c| match t {
+                    7 => format!("{}b", c[0] as i8),
+                    11 => i32::from_be_bytes(c.try_into().unwrap()).to_string(),
+                    _ => format!("{}L", i64::from_be_bytes(c.try_into().unwrap())),
+                })
+                .collect();
+            let kind = ["B", "I", "L"][(t == 11) as usize + 2 * (t == 12) as usize];
+            json!(format!("[{kind}; {}]", items.join(", ")))
+        }
+        8 => json!(nbt_str(r)?),
+        9 => {
+            let item = be::<1>(r)?[0];
+            let n = i32::from_be_bytes(be(r)?).max(0);
+            let mut v = vec![];
+            for _ in 0..n {
+                v.push(nbt_show(item, r, depth + 1)?);
+            }
+            Value::Array(v)
+        }
+        10 => {
+            let mut m = serde_json::Map::new();
+            loop {
+                let ct = be::<1>(r)?[0];
+                if ct == 0 {
+                    break;
+                }
+                let name = nbt_str(r)?;
+                // two keys that read alike can't be told apart: not comparable
+                if m.insert(name, nbt_show(ct, r, depth + 1)?).is_some() {
+                    return None;
+                }
+            }
+            Value::Object(m)
+        }
+        _ => return None,
+    })
+}
+
+fn nbt_view(buf: &[u8]) -> Option<Value> {
+    let mut r = buf;
+    let t = be::<1>(&mut r)?[0];
+    nbt_str(&mut r)?;
+    nbt_show(t, &mut r, 0)
 }
 
 /// One tag payload as JSON. Longs become strings (seeds overflow JS numbers);
@@ -2969,16 +3070,34 @@ fn nbt_root(buf: &[u8]) -> Option<Value> {
     nbt_payload(t, &mut r, 0)
 }
 
-/// An NBT file's bytes, gunzipped if it was gzipped (and whether it was).
-fn nbt_bytes(p: &Path) -> CmdResult<(bool, Vec<u8>)> {
-    let raw = fs::read(p).map_err(err)?;
-    if !raw.starts_with(&[0x1f, 0x8b]) {
-        return Ok((false, raw));
-    }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Packed {
+    Plain,
+    Gzip,
+    Zlib,
+}
+
+/// An NBT file's bytes, unpacked (and how they were packed). Capped, since a
+/// small gzipped file can unpack to far more.
+fn nbt_bytes(p: &Path) -> CmdResult<(Packed, Vec<u8>)> {
     use std::io::Read;
+    const MAX: u64 = 32 << 20;
+    let raw = fs::read(p).map_err(err)?;
+    let packed = match raw.as_slice() {
+        [0x1f, 0x8b, ..] => Packed::Gzip,
+        [0x78, b, ..] if (0x7800u16 | *b as u16).is_multiple_of(31) => Packed::Zlib,
+        _ => return Ok((Packed::Plain, raw)),
+    };
     let mut v = vec![];
-    flate2::read::MultiGzDecoder::new(&raw[..]).read_to_end(&mut v).map_err(err)?;
-    Ok((true, v))
+    let n = match packed {
+        Packed::Gzip => flate2::read::MultiGzDecoder::new(&raw[..]).take(MAX + 1).read_to_end(&mut v),
+        _ => flate2::read::ZlibDecoder::new(&raw[..]).take(MAX + 1).read_to_end(&mut v),
+    }
+    .map_err(err)?;
+    if n as u64 > MAX {
+        return Err("That file is too big to compare here".into());
+    }
+    Ok((packed, v))
 }
 
 /// A lossless NBT tree for merging: compounds are walked, every other tag and
@@ -3036,11 +3155,11 @@ fn nbt_find<'a>(v: &[(Vec<u8>, Tag)], path: &'a str) -> Option<(usize, Option<&'
     v.iter()
         .enumerate()
         .filter_map(|(i, (k, _))| {
-            let k = String::from_utf8_lossy(k);
+            let k = mutf8(k);
             if path == k {
                 return Some((i, k.len(), None));
             }
-            path.strip_prefix(&*k)?.strip_prefix('.').map(|rest| (i, k.len(), Some(rest)))
+            path.strip_prefix(&k[..])?.strip_prefix('.').map(|rest| (i, k.len(), Some(rest)))
         })
         .max_by_key(|x| x.1)
         .map(|(i, _, rest)| (i, rest))
@@ -3132,7 +3251,7 @@ fn nbt_merge(
     skip: &[String],
     lists: &[(String, Vec<(u8, usize)>)],
 ) -> CmdResult<Vec<u8>> {
-    let read = |p: &Path| -> CmdResult<(bool, Vec<u8>, Tag)> {
+    let read = |p: &Path| -> CmdResult<(Packed, Vec<u8>, Tag)> {
         let (gz, buf) = nbt_bytes(p)?;
         let bad = || "That file isn't readable NBT".to_string();
         let mut r = &buf[..];
@@ -3156,13 +3275,20 @@ fn nbt_merge(
     out.extend((name.len() as u16).to_be_bytes());
     out.extend(name);
     nbt_write(&mut out, &tree);
-    if !gz {
-        return Ok(out);
-    }
     use std::io::Write;
-    let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
-    e.write_all(&out).map_err(err)?;
-    e.finish().map_err(err)
+    match gz {
+        Packed::Plain => Ok(out),
+        Packed::Gzip => {
+            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+            e.write_all(&out).map_err(err)?;
+            e.finish().map_err(err)
+        }
+        Packed::Zlib => {
+            let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
+            e.write_all(&out).map_err(err)?;
+            e.finish().map_err(err)
+        }
+    }
 }
 
 fn read_nbt_gz(p: &Path) -> Option<Value> {
@@ -3442,12 +3568,27 @@ fn read_servers(p: &Path) -> Vec<Server> {
         .unwrap_or_default()
 }
 
-// ponytail: plain UTF-8, not Java's modified UTF-8 — only differs for emoji
-// and NUL in server names
+/// Writes a string in Java's modified UTF-8 (see `mutf8`).
 fn nbt_put_str(b: &mut Vec<u8>, s: &str) {
-    let bytes = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
-    b.extend((bytes.len() as u16).to_be_bytes());
-    b.extend(bytes);
+    let mut v: Vec<u8> = vec![];
+    for c in s.chars() {
+        let mut enc = vec![];
+        if c == '\0' {
+            enc.extend([0xC0, 0x80]);
+        } else if (c as u32) > 0xFFFF {
+            for u in c.encode_utf16(&mut [0; 2]) {
+                enc.extend([0xE0 | (*u >> 12) as u8, 0x80 | ((*u >> 6) & 0x3F) as u8, 0x80 | (*u & 0x3F) as u8]);
+            }
+        } else {
+            enc.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        if v.len() + enc.len() > u16::MAX as usize {
+            break;
+        }
+        v.extend(enc);
+    }
+    b.extend((v.len() as u16).to_be_bytes());
+    b.extend(v);
 }
 
 fn servers_nbt(servers: &[Server]) -> Vec<u8> {
@@ -6070,6 +6211,56 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn nbt_view_keeps_types_and_names() {
+        // {b: 1b, i: 1, d: -0.0d, n: "a\0😀", u: [I; 1, 2]}
+        let mut b = vec![10, 0, 0];
+        b.push(1);
+        nbt_put_str(&mut b, "b");
+        b.push(1);
+        b.push(3);
+        nbt_put_str(&mut b, "i");
+        b.extend(1i32.to_be_bytes());
+        b.push(6);
+        nbt_put_str(&mut b, "d");
+        b.extend((-0.0f64).to_be_bytes());
+        b.push(8);
+        nbt_put_str(&mut b, "n");
+        nbt_put_str(&mut b, "a\0😀");
+        b.push(11);
+        nbt_put_str(&mut b, "u");
+        b.extend(2i32.to_be_bytes());
+        b.extend(1i32.to_be_bytes());
+        b.extend(2i32.to_be_bytes());
+        b.push(0);
+        let v = nbt_view(&b).unwrap();
+        assert_eq!(v, json!({"b": "1b", "i": 1, "d": "-0.0d", "n": "a\0😀", "u": "[I; 1, 2]"}));
+        // modified UTF-8 on disk: no plain 4-byte emoji, no raw NUL
+        assert!(!b.windows(4).any(|w| w == "😀".as_bytes()) && b.windows(2).any(|w| w == [0xC0, 0x80]));
+    }
+
+    // throwaway temp folder, never the real minecraft dir
+    #[test]
+    fn nbt_merge_keeps_zlib() {
+        use std::io::Write;
+        let s = Server { name: "A".into(), ip: "x".into(), icon: None, accept_textures: None, hidden: false };
+        let z = |b: &[u8]| {
+            let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
+            e.write_all(b).unwrap();
+            e.finish().unwrap()
+        };
+        let root = std::env::temp_dir().join(format!("mim-zlib-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.dat"), root.join("b.dat"));
+        fs::write(&a, z(&servers_nbt(&[s.clone()]))).unwrap();
+        fs::write(&b, z(&servers_nbt(&[Server { ip: "y".into(), ..s }]))).unwrap();
+        fs::write(&a, nbt_merge(&a, &b, &[], &[], &[("servers".into(), vec![(0, 0), (1, 0)])]).unwrap()).unwrap();
+        let (packed, raw) = nbt_bytes(&a).unwrap();
+        assert_eq!(packed, Packed::Zlib);
+        assert_eq!(nbt_root(&raw).unwrap()["servers"].as_array().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // throwaway temp folder, never the real minecraft dir
     #[test]
     fn nbt_list_keeps_picked_items() {
@@ -6118,7 +6309,7 @@ mod tests {
         fs::write(&a, &out).unwrap();
         let (gz, raw) = nbt_bytes(&a).unwrap();
         let d = &nbt_root(&raw).unwrap()["Data"];
-        assert!(gz);
+        assert_eq!(gz, Packed::Gzip);
         assert_eq!((d["GameType"].as_i64(), d["a.b"].as_str(), d.get("Seed")), (Some(1), Some("theirs"), None));
         // nothing picked: byte-for-byte the same NBT
         let before = nbt_bytes(&b).unwrap().1;

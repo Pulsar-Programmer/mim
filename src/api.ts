@@ -452,8 +452,9 @@ export const api = {
   listConfig: (installation: string | null) => invoke<ConfigOverview>("list_config", { installation }),
   readConfig: (path: string) => invoke<string>("read_config", { path }),
   writeConfig: (path: string, text: string) => invoke<void>("write_config", { path, text }),
-  /** saves a resolved file through any link; the old version goes to the Trash */
-  writeMerged: (d: {
+  /** saves a resolved file through any link; the old version goes to the Trash.
+   * Refused if either file changed since the draft was made. */
+  writeMerged: async (d: {
     path: string;
     text: string;
     whole: boolean;
@@ -461,15 +462,23 @@ export const api = {
     take?: string[];
     skip?: string[];
     lists?: [string, [0 | 1, number][]][];
-  }) =>
-    invoke<void>("write_merged", {
+    seen?: [string, string];
+  }) => {
+    // ponytail: checked just before writing, not atomically with it
+    if (d.seen) {
+      const now = await Promise.all([d.path, d.otherPath].map((p) => invoke<string>("read_config", { path: p })));
+      if (now[0] !== d.seen[0] || now[1] !== d.seen[1])
+        throw new Error(`${d.path.split(/[\\/]/).pop()} changed since you resolved it — open Resolve again`);
+    }
+    return invoke<void>("write_merged", {
       path: d.path,
       text: d.text,
       from: d.whole || d.take ? d.otherPath : null,
       take: d.take ?? null,
       skip: d.skip ?? null,
       lists: d.lists ?? null,
-    }),
+    });
+  },
   /** every place that could hold a copy of this file */
   diffSources: (dest: string) => invoke<OptionsSource[]>("diff_sources", { dest }),
   /** Moves config/ entries into a standard and links them back. Returns the ones the

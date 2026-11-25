@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, OptionsSource } from "./api";
-import { compare, Item, itemsOf, mergeText, NBT, sameValue } from "./compare";
+import { canon, compare, isJson, Item, itemsOf, jparse, leafText, mergeText, NBT, sameValue } from "./compare";
 import { plural } from "./LinkEditor";
 import { LineDiff, TEXT } from "./LinkWizard";
 import { Modal } from "./Modal";
@@ -21,7 +21,9 @@ const keyOf = (s: OptionsSource) => (s.kind === "base" ? "" : s.kind === "standa
 export const stdKey = (s: { name: string; builtin: boolean }) => (s.builtin ? "" : stdScope(s.name));
 export const canDiff = (name: string) => TEXT.test(name);
 
-async function loadSides(dest: string): Promise<Side[]> {
+/** Every copy of the file, and the ones that couldn't be read ("label: why"). */
+async function loadSides(dest: string): Promise<{ sides: Side[]; failed: string[] }> {
+  const failed: string[] = [];
   const byFile = new Map<string, OptionsSource[]>();
   for (const s of await api.diffSources(dest))
     if (s.exists) byFile.set(s.target, [...(byFile.get(s.target) ?? []), s]);
@@ -37,12 +39,13 @@ async function loadSides(dest: string): Promise<Side[]> {
           path: owner.path,
           text: await api.readConfig(owner.path),
         };
-      } catch {
+      } catch (e) {
+        failed.push(`${owner.kind === "base" ? "Shared" : owner.label}: ${String(e).replace(/^Error: /, "")}`);
         return null; // too big or not text: nothing to compare
       }
     })
   );
-  return sides.filter((s): s is Side => !!s);
+  return { sides: sides.filter((s): s is Side => !!s), failed };
 }
 
 /** A resolved file waiting for the caller's own confirm step. Nothing is on disk yet. */
@@ -53,8 +56,10 @@ export interface ResolveDraft {
   whole: boolean;
   text: string;
   changes: number;
-  /** list items (`key#n`) left out */
-  dropped?: string[];
+  /** which version of each list item (`key#n`) is kept; null: left out */
+  items?: Record<string, Choice>;
+  /** both files as they were read: a draft for files changed since is stale */
+  seen?: [string, string];
   /** NBT only: flattened paths to copy from otherPath / remove, and lists as
    * [side, index] items; the backend merges the real tags */
   take?: string[];
@@ -64,22 +69,26 @@ export interface ResolveDraft {
 
 const asList = (v?: string) => {
   try {
-    const x = v === undefined ? null : JSON.parse(v);
+    const x = v === undefined ? null : jparse(v);
     return Array.isArray(x) ? (x as unknown[]) : null;
   } catch {
     return null;
   }
 };
 
-/** A short name for a list item: its name/ip/id if it has one. */
+/** A short name for a list item: its slot and name/ip/id if it has them. */
 function itemLabel(v: unknown) {
   if (v && typeof v === "object" && !Array.isArray(v)) {
     const o = v as Record<string, unknown>;
     const name = ["name", "Name", "ip", "id", "title"].map((k) => o[k]).find((x) => typeof x === "string");
-    if (name) return String(name);
+    const slot = "Slot" in o ? `slot ${leafText(o.Slot).replace(/b$/, "")}: ` : "";
+    if (name) return slot + leafText(name);
   }
-  return JSON.stringify(v);
+  return leafText(v);
 }
+
+/** Rows drawn per list before "show all": long lists stay quick. */
+const ITEM_ROWS = 200;
 
 /** Which file's value a setting takes; null: not set, so it's removed. */
 type Choice = 0 | 1 | null;
@@ -110,13 +119,17 @@ export function ResolveDialog({
   const [pair, setPair] = useState<[number, number]>([0, 1]);
   const [choice, setChoice] = useState<Record<string, Choice>>(draft?.choice ?? {});
   const [whole, setWhole] = useState(draft?.whole ?? false);
-  const [dropped, setDropped] = useState<Set<string>>(new Set(draft?.dropped));
+  const [itemChoice, setItemChoice] = useState<Record<string, Choice>>(draft?.items ?? {});
   const [showAll, setShowAll] = useState(false);
   const [error, setError] = useState("");
+  const [failed, setFailed] = useState<string[]>([]);
+  const [stale, setStale] = useState(false);
+  const [longLists, setLongLists] = useState<Set<string>>(new Set());
 
   useEffect(() => {
     loadSides(dest)
-      .then((list) => {
+      .then(({ sides: list, failed }) => {
+        setFailed(failed);
         const found = list.findIndex((s) => into !== undefined && s.keys.includes(into));
         // a draft must never land in a different file than the one it's for
         if (found < 0) return setSides([]);
@@ -125,8 +138,16 @@ export function ResolveDialog({
           (s, i) => i !== a && (draft ? s.path === draft.otherPath : from !== undefined && s.keys.includes(from))
         );
         const differing = list.findIndex((s, i) => i !== a && s.text !== list[a]?.text);
+        const b = named >= 0 ? named : differing >= 0 ? differing : a === 0 ? 1 : 0;
+        // a draft's picks only mean something for the files it was made from
+        if (draft?.seen && (list[a]?.text !== draft.seen[0] || list[b]?.text !== draft.seen[1])) {
+          setStale(true);
+          setChoice({});
+          setItemChoice({});
+          setWhole(false);
+        }
         setSides(list);
-        setPair([a, named >= 0 ? named : differing >= 0 ? differing : a === 0 ? 1 : 0]);
+        setPair([a, b]);
       })
       .catch((e) => setError(String(e)));
     // only on open
@@ -151,23 +172,34 @@ export function ResolveDialog({
         : [],
     [cmp, isOptions]
   );
-  // differing lists open up item by item (json and NBT, where a list can be written back)
+  // differing lists open up item by item, where a list can be written back (json, NBT)
   const lists = useMemo(() => {
     const out = new Map<string, Item[]>();
-    if (!cmp?.mergeable || !a || !(nbt || a.text.trimStart().startsWith("{"))) return out;
+    if (!cmp?.mergeable || !a || !(nbt || isJson(a.text, dest))) return out;
     for (const k of cmp.keys) {
       const [x, y] = [asList(cmp.maps[0].get(k)), asList(cmp.maps[1].get(k))];
-      const items = x && y ? itemsOf(k, x, y) : [];
-      // same items in another order: picked whole, like any other value
-      if (items.some((it) => !it.in[0] || !it.in[1])) out.set(k, items);
+      const items = x && y ? itemsOf(k, x, y, dest) : null;
+      if (items) out.set(k, items);
     }
     return out;
-  }, [cmp, a, nbt]);
-  const kept = (k: string) => lists.get(k)!.filter((it) => !dropped.has(it.id));
-  const listChanges = [...lists.keys()].reduce(
-    (n, k) => n + kept(k).filter((it) => !it.in[0]).length + lists.get(k)!.filter((it) => it.in[0] && dropped.has(it.id)).length,
-    0
-  );
+  }, [cmp, a, nbt, dest]);
+  /** an item's kept version: the saved file's if it has one, else the other's */
+  const pickOf = (it: Item): Choice => {
+    const c = it.id in itemChoice ? itemChoice[it.id] : it.a ? 0 : 1;
+    return c === null ? null : (c === 0 ? it.a : it.b) ? c : it.a ? 0 : 1;
+  };
+  const sameItem = (it: Item) => !!it.a && !!it.b && canon(it.a.value) === canon(it.b.value);
+  const itemChanged = (it: Item) => {
+    const c = pickOf(it);
+    return it.a ? c === null || (c === 1 && !sameItem(it)) : c !== null;
+  };
+  const kept = (k: string) =>
+    lists.get(k)!.flatMap((it) => {
+      const c = pickOf(it);
+      const v = c === 0 ? it.a : c === 1 ? it.b : undefined;
+      return v ? [{ side: c as 0 | 1, ...v }] : [];
+    });
+  const listChanges = [...lists.values()].reduce((n, items) => n + items.filter(itemChanged).length, 0);
   const rows = showAll ? allKeys : keys;
   // what's already in the saved file stays; settings only the other has come along
   const chosen = (k: string): Choice => {
@@ -185,7 +217,8 @@ export function ResolveDialog({
   function choosePair(next: [number, number]) {
     setPair(next);
     setChoice({});
-    setDropped(new Set());
+    setItemChoice({});
+    setStale(false);
     setWhole(false);
     setError("");
   }
@@ -212,10 +245,11 @@ export function ResolveDialog({
           ? {
               take: Object.keys(picks),
               skip: [...skip],
-              lists: [...lists.keys()].map((k) => [k, kept(k).map((it) => [it.from, it.at])] as [string, [0 | 1, number][]]),
+              lists: [...lists.keys()].map((k) => [k, kept(k).map((it) => [it.side, it.at])] as [string, [0 | 1, number][]]),
             }
           : {};
-      onStage({ path: a.path, otherPath: b.path, choice, whole, text, changes, dropped: [...dropped], ...tags });
+      const seen: [string, string] = [a.text, b.text];
+      onStage({ path: a.path, otherPath: b.path, choice, whole, text, changes, items: itemChoice, seen, ...tags });
       onClose();
     } catch (e) {
       setError(String(e));
@@ -240,7 +274,11 @@ export function ResolveDialog({
       {cmp?.mergeable && rows.length > 1 && (
         <button
           className="linklike"
-          onClick={() => setChoice({ ...choice, ...Object.fromEntries(rows.map((k) => [k, at])) })}
+          onClick={() => {
+            setChoice({ ...choice, ...Object.fromEntries(rows.map((k) => [k, at])) });
+            const items = [...lists.values()].flat().filter((it) => (at ? it.b : it.a));
+            setItemChoice({ ...itemChoice, ...Object.fromEntries(items.map((it) => [it.id, at])) });
+          }}
         >
           use all
         </button>
@@ -277,7 +315,11 @@ export function ResolveDialog({
         {!sides ? (
           error ? <p className="sf-error" role="alert">{error}</p> : <div className="le-row skeleton" />
         ) : sides.length < 2 || !a || !b || !cmp ? (
-          <p className="le-empty">Only one copy of this file exists, so there's nothing to compare.</p>
+          <p className="le-empty">
+            {failed.length
+              ? `Only one copy could be read, so there's nothing to compare.`
+              : "Only one copy of this file exists, so there's nothing to compare."}
+          </p>
         ) : (
           <>
             <div className="rs-grid rs-columns">
@@ -301,46 +343,65 @@ export function ResolveDialog({
               ) : (
                 rows.map((k) => {
                   const items = lists.get(k);
-                  if (items)
+                  if (items) {
+                    const shown = longLists.has(k) ? items : items.slice(0, ITEM_ROWS);
                     return (
                       <div key={k} className="rs-list-group">
                         <div className="rs-grid rs-row">
                           <span className="rs-key" title={k}>{k}</span>
-                          <span className="rs-value unset">{plural(items.filter((it) => it.in[0]).length, "item")}</span>
-                          <span className="rs-value unset">{plural(items.filter((it) => it.in[1]).length, "item")}</span>
+                          <span className="rs-value unset">{plural(items.filter((it) => it.a).length, "item")}</span>
+                          <span className="rs-value unset">{plural(items.filter((it) => it.b).length, "item")}</span>
                           <span />
                         </div>
-                        {items.map((it) => {
-                          const on = !dropped.has(it.id);
-                          const label = itemLabel(it.value);
-                          const toggle = () => {
-                            const next = new Set(dropped);
-                            if (on) next.add(it.id);
-                            else next.delete(it.id);
-                            setDropped(next);
-                          };
+                        {shown.map((it) => {
+                          const c = pickOf(it);
+                          const same = sameItem(it);
+                          const pick = (at: Choice) => setItemChoice({ ...itemChoice, [it.id]: at });
                           return (
-                            <div key={it.id} className={`rs-grid rs-row rs-item ${it.in[0] && it.in[1] ? "same" : ""}`}>
-                              <span className="rs-key" title={JSON.stringify(it.value, null, 2)}>{label}</span>
-                              {([0, 1] as const).map((at) => (
-                                <span key={at} className={`rs-value ${it.in[at] ? "" : "unset"}`}>
-                                  {it.in[at] ? "has it" : "—"}
-                                </span>
-                              ))}
-                              <button
-                                className="rs-value rs-unset"
-                                aria-pressed={on}
-                                aria-label={`${k}: ${on ? "drop" : "keep"} ${label}`}
-                                title={on ? "Kept · click to leave it out" : "Left out · click to keep it"}
-                                onClick={toggle}
-                              >
-                                {on ? "Keep" : "Drop"}
-                              </button>
+                            <div key={it.id} className={`rs-grid rs-row rs-item ${same ? "same" : ""}`}>
+                              <span className="rs-key" title={canon((it.a ?? it.b)!.value, 2)}>
+                                {itemLabel((it.a ?? it.b)!.value)}
+                              </span>
+                              {([0, 1] as const).map((at) => {
+                                const v = at ? it.b : it.a;
+                                const label = !v ? "not in this file" : same ? "same" : it.a && it.b ? "this version" : "has it";
+                                return (
+                                  <button
+                                    key={at}
+                                    className={`rs-value ${v ? "" : "unset"}`}
+                                    aria-pressed={v ? c !== null && (same || c === at) : c === null}
+                                    aria-label={`${itemLabel((it.a ?? it.b)!.value)}: ${v ? `use ${at ? b.label : a.label}'s` : "leave out"}`}
+                                    title={v ? canon(v.value, 2) : "Leave it out"}
+                                    onClick={() => pick(v ? at : null)}
+                                  >
+                                    {label}
+                                  </button>
+                                );
+                              })}
+                              {it.a && it.b ? (
+                                <button
+                                  className="rs-value rs-unset unset"
+                                  aria-pressed={c === null}
+                                  aria-label={`${itemLabel(it.a.value)}: leave out`}
+                                  title="Leave it out"
+                                  onClick={() => pick(null)}
+                                >
+                                  Drop
+                                </button>
+                              ) : (
+                                <span />
+                              )}
                             </div>
                           );
                         })}
+                        {shown.length < items.length && (
+                          <button className="linklike rs-more" onClick={() => setLongLists(new Set([...longLists, k]))}>
+                            Show all {items.length} items
+                          </button>
+                        )}
                       </div>
                     );
+                  }
                   const c = chosen(k);
                   const both = cmp.maps[0].has(k) && cmp.maps[1].has(k);
                   return (
@@ -389,11 +450,20 @@ export function ResolveDialog({
                 This format can't be mixed. Replace {a.label}'s file with {b.label}'s
               </label>
             )}
+            {stale && (
+              <p className="hint rs-note" role="status">
+                These files changed since you resolved them, so your earlier picks were cleared.
+              </p>
+            )}
             {a.users.length > 0 && changes > 0 && (
               <p className="hint rs-note">Also changes it for {a.users.join(", ")}.</p>
             )}
             {error && <p className="sf-error" role="alert">{error}</p>}
           </>
+        )}
+
+        {failed.length > 0 && (
+          <p className="hint rs-note">Couldn't read {failed.join(" · ")}</p>
         )}
 
         <footer className="share-foot le-foot">
