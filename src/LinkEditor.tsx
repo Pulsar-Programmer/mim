@@ -1,5 +1,5 @@
 import { ReactElement, useEffect, useMemo, useState } from "react";
-import { api, entriesFor, Installation, LinkState, Standard, StandardEntry } from "./api";
+import { api, entriesFor, Installation, LinkState, plural, Standard, StandardEntry } from "./api";
 import { Modal } from "./Modal";
 import { Avatar, StandardAvatar } from "./Places";
 import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
@@ -46,7 +46,6 @@ export function buildTree(entries: StandardEntry[]): TreeNode[] {
 }
 
 export const leaves = (n: TreeNode): string[] => (n.entry ? [n.entry.rel_path] : n.kids.flatMap(leaves));
-export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 /** `r` is somewhere inside `a` */
 const under = (r: string, a: string) => r.startsWith(`${a}/`);
 
@@ -194,7 +193,7 @@ export function LinkEditor({
     setBusy(true);
     try {
       // first, so links and copies below carry the resolved version
-      for (const [, d] of draftList) await api.writeMerged(d);
+      await api.writeMerged(...draftList.map(([, d]) => d));
       let renamed: string[] = [];
       if (merge.length) renamed = await api.mergeShared(inst.name, merge.map((r) => r.split("/")[1]));
       // before linking, so a folder link can give way to links inside it

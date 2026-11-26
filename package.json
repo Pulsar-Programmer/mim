@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "check": "bun scripts/check_compare.ts && bun run build && cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "preview": "vite preview",
     "tauri": "tauri",
     "web": "bun install --cwd web && bun run --cwd web dev",

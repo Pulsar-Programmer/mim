@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, Installation, Standard } from "./api";
 import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
+import { Modal } from "./Modal";
 
 /** The + on a standard: pick what's in a game folder, or type a path. */
 export function AddToStandard({
@@ -16,8 +17,6 @@ export function AddToStandard({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => ref.current?.showModal(), []);
   const [from, setFrom] = useState(""); // "": the Minecraft folder
   const [items, setItems] = useState<[string, boolean][] | null>(null);
   const [want, setWant] = useState<Set<string>>(new Set());
@@ -59,19 +58,22 @@ export function AddToStandard({
     if (!names.length || busy) return;
     setBusy(true);
     try {
-      const inWay = await api.addToStandard(std.name, from || null, names, replace, merge);
+      // first, while both copies are still there. From an installation, replacing
+      // keeps the standard's (now resolved) copy; from the Minecraft folder it would
+      // copy the source over it, so resolved names are left out of the add.
+      if (replace) await api.writeMerged(...resolved);
+      const rest = from || !replace ? names : names.filter((n) => !drafts[n]);
+      const inWay = rest.length ? await api.addToStandard(std.name, from || null, rest, replace, merge) : [];
       if (inWay.length && !replace) {
         setClash(inWay);
       } else {
-        // after the add: replacing copies the source over the standard's file
-        for (const d of resolved) await api.writeMerged(d);
         notify(
           `Added ${names.length === 1 ? names[0] : `${names.length} items`} to ${std.name}` +
             (from ? ` · ${from} now links to it` : "") +
             (resolved.length ? ` · ${resolved.length} resolved` : "")
         );
         onDone();
-        ref.current?.close();
+        onClose();
       }
     } catch (e) {
       notify(String(e));
@@ -89,12 +91,7 @@ export function AddToStandard({
 
   return (
     <>
-    <dialog
-      ref={ref}
-      className="share-dialog le-dialog"
-      onClose={onClose}
-      onClick={(e) => e.target === ref.current && !busy && ref.current.close()}
-    >
+    <Modal className="share-dialog le-dialog" label={`Add to ${std.name}`} locked={busy} onClose={onClose}>
       <div className="share-body">
         <header className="share-head">
           <div>
@@ -189,7 +186,7 @@ export function AddToStandard({
         )}
 
         <footer className="share-foot le-foot">
-          <button className="btn" onClick={() => ref.current?.close()} disabled={busy}>
+          <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button className="btn primary" onClick={() => add(allResolved)} disabled={!names.length || busy}>
@@ -197,7 +194,7 @@ export function AddToStandard({
           </button>
         </footer>
       </div>
-    </dialog>
+    </Modal>
     {diffing && (
       <ResolveDialog
         dest={diffing}

@@ -401,6 +401,17 @@ export interface InstallSpec {
   copies: string[];
 }
 
+interface MergeDraft {
+  path: string;
+  text: string;
+  whole: boolean;
+  otherPath: string;
+  take?: string[];
+  skip?: string[];
+  lists?: [string, [0 | 1, number][]][];
+  seen?: [string, string];
+}
+
 export const api = {
   listInstallations: () => invoke<Installation[]>("list_installations"),
   listGameVersions: () => invoke<GameVersion[]>("list_game_versions"),
@@ -452,32 +463,25 @@ export const api = {
   listConfig: (installation: string | null) => invoke<ConfigOverview>("list_config", { installation }),
   readConfig: (path: string) => invoke<string>("read_config", { path }),
   writeConfig: (path: string, text: string) => invoke<void>("write_config", { path, text }),
-  /** saves a resolved file through any link; the old version goes to the Trash.
-   * Refused if either file changed since the draft was made. */
-  writeMerged: async (d: {
-    path: string;
-    text: string;
-    whole: boolean;
-    otherPath: string;
-    take?: string[];
-    skip?: string[];
-    lists?: [string, [0 | 1, number][]][];
-    seen?: [string, string];
-  }) => {
+  /** Saves resolved files through any link; old versions go to the Trash.
+   * Refused, before anything is written, if any file changed since its draft was made. */
+  writeMerged: async (...drafts: MergeDraft[]) => {
     // ponytail: checked just before writing, not atomically with it
-    if (d.seen) {
+    for (const d of drafts) {
+      if (!d.seen) continue;
       const now = await Promise.all([d.path, d.otherPath].map((p) => invoke<string>("read_config", { path: p })));
       if (now[0] !== d.seen[0] || now[1] !== d.seen[1])
         throw new Error(`${d.path.split(/[\\/]/).pop()} changed since you resolved it — open Resolve again`);
     }
-    return invoke<void>("write_merged", {
-      path: d.path,
-      text: d.text,
-      from: d.whole || d.take ? d.otherPath : null,
-      take: d.take ?? null,
-      skip: d.skip ?? null,
-      lists: d.lists ?? null,
-    });
+    for (const d of drafts)
+      await invoke<void>("write_merged", {
+        path: d.path,
+        text: d.text,
+        from: d.whole || d.take ? d.otherPath : null,
+        take: d.take ?? null,
+        skip: d.skip ?? null,
+        lists: d.lists ?? null,
+      });
   },
   /** every place that could hold a copy of this file */
   diffSources: (dest: string) => invoke<OptionsSource[]>("diff_sources", { dest }),
@@ -581,6 +585,8 @@ export const api = {
 
 /** Links pasted together, split on spaces, commas or new lines. */
 export const splitLinks = (text: string) => text.split(/[\s,]+/).filter(Boolean);
+
+export const plural = (n: number, w: string, ws = `${w}s`) => `${n} ${n === 1 ? w : ws}`;
 
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, formatBytes, InstCopy, Installation, Linkable, Standard, timeAgo } from "./api";
+import { api, formatBytes, InstCopy, Installation, Linkable, plural, Standard, timeAgo } from "./api";
 import { compare, Comparison, mergeText, sameValue } from "./compare";
 import { useCached } from "./hooks";
 import { CARET, DIR, FILE } from "./LinkEditor";
 import { Avatar } from "./Places";
-// import { ResolveDialog } from "./Resolve"; // see the Resolve note in the render below
+import { LineDiff, letter, TEXT } from "./Resolve";
 import { brief } from "./settings";
 
 const FOLDER_LABEL: Record<string, string> = {
@@ -12,12 +12,7 @@ const FOLDER_LABEL: Record<string, string> = {
   resourcepacks: "Resource packs",
   screenshots: "Screenshots",
 };
-// mirrors TEXT_EXTS in lib.rs: what read_config will open
-/** Anything not known binary: mods use all sorts of config extensions (the backend checks the bytes). */
-export const TEXT = /^(?!.*\.(jar|zip|gz|png|jpe?g|gif|webp|ogg|mp3|wav|mca|mcr|class|exe|dll|so|dylib|ttf|otf|db|sqlite|lock)$)/i;
-const letter = (k: number) => String.fromCharCode(65 + (k % 26));
 const ago = (secs: number) => (secs > 0 && secs < 8e12 ? timeAgo(new Date(secs * 1000).toISOString()) : "—");
-const plural = (n: number, w: string, ws = `${w}s`) => `${n} ${n === 1 ? w : ws}`;
 const isConfig = (l: Linkable) => l.dest.startsWith("config/");
 const under = (dest: string, folder: string) => dest.startsWith(`${folder}/`);
 
@@ -130,7 +125,6 @@ export function LinkWizard({
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [result, setResult] = useState<string[]>([]);
-  // const [resolving, setResolving] = useState<Linkable | null>(null);
 
   const linkedTo = (i: Installation) =>
     i.linked.length > 0 || standards.some((s) => !s.builtin && s.installations.includes(i.name));
@@ -204,6 +198,13 @@ export function LinkWizard({
     setScan(null);
     setArmed(false);
     setWholeDirs(new Set());
+    // choices point at versions by position: a new scan's versions differ
+    setFrom({});
+    setUnmerged(new Set());
+    setDecided(false);
+    setDrops({});
+    setPicks({});
+    setHow({});
     try {
       const list = await api.scanLinkables([...picked]);
       if (id !== scanId.current) return;
@@ -814,19 +815,7 @@ export function LinkWizard({
         </div>
       )}
 
-      {/* Possible future action: Resolve here saves to disk right away, before Link is
-          confirmed. Bring it back once it can stage a draft that Link applies, the way
-          LinkEditor does.
-      {resolving && (
-        <ResolveDialog
-          dest={resolving.dest}
-          into={versionsOf(resolving)[0]?.copies[0].installation}
-          from={versionsOf(resolving)[1]?.copies[0].installation}
-          notify={notify}
-          onClose={() => setResolving(null)}
-          onDone={rescan}
-        />
-      )} */}
+      {/* No Resolve here: choices stay staged until Link is confirmed. */}
 
       {step === "done" && (
         <section className="lw-done">
@@ -1274,35 +1263,6 @@ function FileDetail({
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-/** For nested files (json…): each other version's lines against the kept one. */
-export function LineDiff({ versions, keeper, texts }: { versions: { hash: string }[]; keeper: number; texts: string[] }) {
-  const lines = (t: string) => t.split(/\r?\n/).map((x) => x.trimEnd()).filter((x) => x.trim());
-  const base = new Set(lines(texts[keeper] ?? ""));
-  return (
-    <div className="lw-lines">
-      {versions.map((v, k) => {
-        if (k === keeper) return null;
-        const mine = lines(texts[k] ?? "");
-        const set = new Set(mine);
-        const plus = mine.filter((x) => !base.has(x));
-        const minus = [...base].filter((x) => !set.has(x));
-        return plus.length + minus.length === 0 ? (
-          <p key={v.hash} className="le-empty">{letter(k)}: same lines, different order.</p>
-        ) : (
-          <pre key={v.hash} className="lw-pre">
-            {minus.slice(0, 80).map((x, n) => (
-              <div key={`m${n}`} className="keep">{`${letter(keeper)}  ${x}`}</div>
-            ))}
-            {plus.slice(0, 80).map((x, n) => (
-              <div key={`p${n}`} className="lose">{`${letter(k)}  ${x}`}</div>
-            ))}
-          </pre>
-        );
-      })}
     </div>
   );
 }

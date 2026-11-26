@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   api,
   ConfigFile,
@@ -6,6 +6,7 @@ import {
   formatBytes,
   Installation,
   Mod,
+  plural,
   Standard,
   timeAgo,
 } from "./api";
@@ -13,6 +14,7 @@ import { brief } from "./settings";
 import { useCached } from "./hooks";
 import { instancePlaces, PlacePicker, StandardAvatar } from "./Places";
 import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
+import { Modal } from "./Modal";
 import { NBT } from "./compare";
 
 /**
@@ -495,8 +497,6 @@ function ShareDialog({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => ref.current?.showModal(), []);
   const [picked, setPicked] = useState(new Set(initial));
   const [std, setStd] = useState<string | null>(standards[0]?.name ?? null);
   // a standard typed in here, made when Share is clicked
@@ -534,13 +534,14 @@ function ShareDialog({
     if (!std || !rels.length) return;
     setBusy(true);
     try {
+      // first, while both copies are still there: sharing keeps the standard's copy
+      await api.writeMerged(...resolved);
       if (!chosen) await api.createStandard(std);
       const blocked = await api.shareConfig(installation, std, rels, inWay.length > 0);
       if (blocked.length && !inWay.length) {
         notify(`"${std}" already has ${blocked.join(", ")} — pick again to use its copy`);
         return onDone();
       }
-      for (const d of resolved) await api.writeMerged(d);
       notify(
         `Shared ${rels.length === 1 ? rels[0] : `${rels.length} files`} through "${std}"` +
           (inWay.length ? ` · ${installation}'s own ${inWay.length === 1 ? "copy" : "copies"} moved to Trash` : "") +
@@ -567,16 +568,10 @@ function ShareDialog({
       </span>
     </button>
   );
-  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 
   return (
     <>
-    <dialog
-      ref={ref}
-      className="share-dialog"
-      onClose={onClose}
-      onClick={(e) => e.target === ref.current && ref.current.close()}
-    >
+    <Modal className="share-dialog" label="Share configs" locked={busy} onClose={onClose}>
       <div className="share-body">
         <header className="share-head">
           <span
@@ -687,7 +682,7 @@ function ShareDialog({
         )}
 
         <footer className="share-foot">
-          <button className="btn" onClick={() => ref.current?.close()}>
+          <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
           <button className="btn primary" onClick={share} disabled={!std || !rels.length || busy}>
@@ -703,7 +698,7 @@ function ShareDialog({
           </button>
         </footer>
       </div>
-    </dialog>
+    </Modal>
     {diffing && chosen && (
       <ResolveDialog
         dest={`config/${diffing}`}

@@ -43,9 +43,22 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 /// Set to point MIM at a sample folder instead of the real one (see `bun run dev:sample`).
 const MC_DIR_ENV: &str = "MIM_MINECRAFT_DIR";
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own Minecraft folder, so tests needn't share the process-wide env var.
+    static TEST_MC_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn mc_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_MC_DIR.with(|d| d.borrow().clone()) {
+        return dir;
+    }
     if let Some(dir) = std::env::var_os(MC_DIR_ENV) {
         return PathBuf::from(dir);
+    }
+    if cfg!(test) {
+        panic!("tests must never touch the real Minecraft folder");
     }
     // where the official launcher keeps it on each OS
     if cfg!(windows) {
@@ -4035,7 +4048,8 @@ fn trash_target(mc: &Path, path: &str) -> CmdResult<PathBuf> {
 }
 
 /// Who else a change to these items reaches because they're shared. A linked
-/// file only counts with `follow_links`: removing one just removes the link.
+/// file's target only counts with `follow_links`: removing one just removes the
+/// link, though that's everyone's loss when the folder holding it is shared.
 #[tauri::command(async)]
 fn shared_with(paths: Vec<String>, follow_links: bool) -> Vec<String> {
     shared_with_in(&mc_dir(), &paths, follow_links)
@@ -4045,16 +4059,23 @@ fn shared_with_in(mc: &Path, paths: &[String], follow_links: bool) -> Vec<String
     let mut games = vec![("the Minecraft folder".to_string(), mc.to_path_buf())];
     games.extend(visible_children(&mc.join("installations")));
     let mut who = std::collections::BTreeSet::new();
-    for p in paths.iter().map(Path::new).filter(|p| follow_links || !p.is_symlink()) {
+    for p in paths.iter().map(Path::new) {
         let (Some(name), Some(parent)) = (p.file_name(), p.parent()) else { continue };
         let (Some(folder), Some(own)) = (parent.file_name(), parent.parent().map(canon)) else { continue };
-        let real = canon(p);
+        let link = p.is_symlink();
+        // the same folder entry (what release_item removes), or the same file behind it
+        let (entry, real) = (canon(parent).join(name), canon(p));
         let others: Vec<_> = games
             .iter()
-            .filter(|(_, g)| canon(g) != own && canon(&g.join(folder).join(name)) == real)
+            .filter(|(_, g)| {
+                let theirs = g.join(folder);
+                canon(g) != own
+                    && (canon(&theirs).join(name) == entry
+                        || ((follow_links || !link) && canon(&theirs.join(name)) == real))
+            })
             .map(|(n, _)| n.clone())
             .collect();
-        if others.is_empty() && (p.is_symlink() || parent.is_symlink()) {
+        if others.is_empty() && ((link && follow_links) || parent.is_symlink()) {
             who.insert("the linked standard".to_string());
         }
         who.extend(others);
@@ -6323,6 +6344,7 @@ mod tests {
     fn link_warns_then_detach_copies_back() {
         let root = std::env::temp_dir().join(format!("mim-std-{}", uuid::Uuid::new_v4()));
         let (std, inst) = (root.join("standards/PvP"), root.join("inst"));
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         fs::create_dir_all(std.join("1.21.10")).unwrap();
         fs::create_dir_all(&inst).unwrap();
         fs::write(std.join("options.txt"), "fov:90").unwrap();
@@ -6497,14 +6519,13 @@ mod tests {
     // throwaway temp folder, never the real minecraft dir
         // sets the Minecraft folder: cargo test one_shared_world -- --ignored
     #[test]
-    #[ignore]
     fn one_shared_world_links_on_its_own() {
         let root = std::env::temp_dir().join(format!("mim-world-{}", uuid::Uuid::new_v4()));
         let inst = root.join("installations/A");
         fs::create_dir_all(root.join("saves/World/region")).unwrap();
         fs::create_dir_all(root.join("saves/Other")).unwrap();
         fs::create_dir_all(inst.join("saves/Mine")).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         let rel = format!("{SHARED}/saves");
 
         // the folder lists its worlds, and one of them links alone
@@ -6528,14 +6549,13 @@ mod tests {
 
     // sets the Minecraft folder: cargo test shared_config -- --ignored
     #[test]
-    #[ignore]
     fn shared_config_can_be_one_folder_link() {
         let root = std::env::temp_dir().join(format!("mim-shcfg-{}", uuid::Uuid::new_v4()));
         let inst = root.join("installations/A");
         fs::create_dir_all(root.join("config")).unwrap();
         fs::create_dir_all(&inst).unwrap();
         fs::write(root.join("config/sodium.json"), "mc").unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         let rels = vec![format!("{SHARED}/config/sodium.json")];
         let src = folder_src(SHARED, "config", &rels).unwrap();
         assert!(link_folder_in(&inst, &src, "config", false).unwrap().is_empty());
@@ -7558,6 +7578,13 @@ mod tests {
         // removing that link on its own leaves the original
         symlink(saves.join("Solo"), own.join("Solo")).unwrap();
         assert_eq!(release_item(&root, &at(own.join("Solo"))).unwrap(), canon(&own).join("Solo"));
+        assert!(saves.join("Solo").is_dir());
+        assert!(shared_with_in(&root, &[at(own.join("Solo"))], false).is_empty());
+
+        // a link inside the shared folder is one entry for everyone sharing it
+        symlink(saves.join("Solo"), saves.join("Alias")).unwrap();
+        assert_eq!(shared_with_in(&root, &[at(a.join("Alias"))], false), vec!["B".to_string(), "the Minecraft folder".to_string()]);
+        assert_eq!(release_item(&root, &at(a.join("Alias"))).unwrap(), saves.join("Alias"));
         assert!(saves.join("Solo").is_dir());
         fs::remove_dir_all(&root).unwrap();
     }

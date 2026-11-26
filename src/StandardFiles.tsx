@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, Installation, Standard } from "./api";
-import { buildTree, CARET, DIR, FILE, leaves, plural, TreeNode } from "./LinkEditor";
+import { useMemo, useState } from "react";
+import { api, Installation, plural, Standard } from "./api";
+import { buildTree, CARET, DIR, FILE, leaves, TreeNode } from "./LinkEditor";
 import { Modal } from "./Modal";
 import { StandardAvatar } from "./Places";
 import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
@@ -229,8 +229,6 @@ export function StandardFiles({
   onDone: () => void;
   onClose: () => void;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => ref.current?.showModal(), []);
   const [sel, setSel] = useState(initial);
   const [instName, setInstName] = useState("");
   const [q, setQ] = useState("");
@@ -246,10 +244,8 @@ export function StandardFiles({
   async function saveDrafts() {
     setSaving(true);
     try {
-      for (const [r, d] of pending) {
-        await api.writeMerged(d);
-        setDrafts(({ [r]: _, ...rest }) => rest);
-      }
+      await api.writeMerged(...pending.map(([, d]) => d));
+      setDrafts({});
       notify(`Saved ${plural(pending.length, "resolved file")} · old versions in Trash`);
     } catch (e) {
       notify(String(e));
@@ -349,12 +345,7 @@ export function StandardFiles({
 
   return (
     <>
-    <dialog
-      ref={ref}
-      className="share-dialog sf-dialog"
-      onClose={onClose}
-      onClick={(e) => e.target === ref.current && !saving && ref.current.close()}
-    >
+    <Modal className="share-dialog sf-dialog" label="Edit files" locked={saving} onClose={onClose}>
       <div className="share-body">
         <header className="sf-head">
           <h2>Edit files</h2>
@@ -379,7 +370,7 @@ export function StandardFiles({
               </option>
             ))}
           </select>
-          <button className="linklike" onClick={() => ref.current?.close()}>
+          <button className="linklike" onClick={onClose} disabled={saving}>
             close
           </button>
         </header>
@@ -451,7 +442,7 @@ export function StandardFiles({
           </footer>
         )}
       </div>
-    </dialog>
+    </Modal>
     {diffing && (
       <ResolveDialog
         dest={diffing.dest}

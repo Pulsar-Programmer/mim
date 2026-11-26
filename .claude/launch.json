@@ -2,7 +2,7 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "mim-ui",
+      "name": "mim-ui (frontend only, no Tauri backend)",
       "runtimeExecutable": "bun",
       "runtimeArgs": ["run", "dev"],
       "port": 1420

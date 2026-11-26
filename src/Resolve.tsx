@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, OptionsSource } from "./api";
+import { api, OptionsSource, plural } from "./api";
 import { canon, compare, isJson, Item, itemsOf, jparse, leafText, mergeText, NBT, sameValue } from "./compare";
-import { plural } from "./LinkEditor";
-import { LineDiff, TEXT } from "./LinkWizard";
 import { Modal } from "./Modal";
 import { labelOf, show } from "./OptionsView";
 import { stdScope } from "./Places";
@@ -15,6 +13,10 @@ interface Side {
   path: string;
   text: string;
 }
+
+/** Anything not known binary: mods use all sorts of config extensions (the backend checks the bytes). */
+export const TEXT = /^(?!.*\.(jar|zip|gz|png|jpe?g|gif|webp|ogg|mp3|wav|mca|mcr|class|exe|dll|so|dylib|ttf|otf|db|sqlite|lock)$)/i;
+export const letter = (k: number) => String.fromCharCode(65 + (k % 26));
 
 const keyOf = (s: OptionsSource) => (s.kind === "base" ? "" : s.kind === "standard" ? stdScope(s.label) : s.label);
 /** The place key for a standard, as `into` / `from` expect. */
@@ -478,5 +480,34 @@ export function ResolveDialog({
         </footer>
       </div>
     </Modal>
+  );
+}
+
+/** For nested files (json…): each other version's lines against the kept one. */
+export function LineDiff({ versions, keeper, texts }: { versions: { hash: string }[]; keeper: number; texts: string[] }) {
+  const lines = (t: string) => t.split(/\r?\n/).map((x) => x.trimEnd()).filter((x) => x.trim());
+  const base = new Set(lines(texts[keeper] ?? ""));
+  return (
+    <div className="lw-lines">
+      {versions.map((v, k) => {
+        if (k === keeper) return null;
+        const mine = lines(texts[k] ?? "");
+        const set = new Set(mine);
+        const plus = mine.filter((x) => !base.has(x));
+        const minus = [...base].filter((x) => !set.has(x));
+        return plus.length + minus.length === 0 ? (
+          <p key={v.hash} className="le-empty">{letter(k)}: same lines, different order.</p>
+        ) : (
+          <pre key={v.hash} className="lw-pre">
+            {minus.slice(0, 80).map((x, n) => (
+              <div key={`m${n}`} className="keep">{`${letter(keeper)}  ${x}`}</div>
+            ))}
+            {plus.slice(0, 80).map((x, n) => (
+              <div key={`p${n}`} className="lose">{`${letter(k)}  ${x}`}</div>
+            ))}
+          </pre>
+        );
+      })}
+    </div>
   );
 }
