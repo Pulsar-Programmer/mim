@@ -7726,6 +7726,14 @@ pub fn run() {
             // screenshots load straight from disk, but only from the minecraft folder
             use tauri::Manager;
             let _ = app.asset_protocol_scope().allow_directory(mc_dir(), true);
+            // the page shows the hidden window once it has painted; if it never
+            // does (a script error), show it anyway rather than run invisibly
+            if let Some(w) = app.get_webview_window("main") {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let _ = w.show();
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
