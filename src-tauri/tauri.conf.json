@@ -23,7 +23,28 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": {
+        "default-src": "'none'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self'",
+        "img-src": "'self' data: blob: asset: http://asset.localhost https://asset.localhost thumb: http://thumb.localhost https://thumb.localhost https://cdn.modrinth.com https://modrinth.com https://github.com https://raw.githubusercontent.com https://gitlab.com",
+        "connect-src": "'self' ipc: http://ipc.localhost https://ipc.localhost",
+        "base-uri": "'none'",
+        "frame-ancestors": "'none'",
+        "form-action": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'none'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self'",
+        "img-src": "'self' data: blob: asset: http://asset.localhost https://asset.localhost thumb: http://thumb.localhost https://thumb.localhost https://cdn.modrinth.com https://modrinth.com https://github.com https://raw.githubusercontent.com https://gitlab.com",
+        "connect-src": "'self' ipc: http://ipc.localhost https://ipc.localhost ws://localhost:1420",
+        "base-uri": "'none'",
+        "frame-ancestors": "'none'",
+        "form-action": "'none'"
+      },
       "assetProtocol": {
         "enable": true,
         "scope": []

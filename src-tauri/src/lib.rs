@@ -144,6 +144,20 @@ fn temporary_sibling(path: &Path) -> PathBuf {
     path.with_file_name(format!(".mim-{}", uuid::Uuid::new_v4()))
 }
 
+fn url_segment(value: &str) -> CmdResult<percent_encoding::PercentEncode<'_>> {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const RESERVED: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+    if matches!(value, "" | "." | "..") {
+        return Err("Invalid URL path segment".into());
+    }
+    Ok(utf8_percent_encode(value, RESERVED))
+}
+
+fn fabric_profile_id(profile: &Value) -> CmdResult<&str> {
+    profile["id"].as_str().filter(|id| valid_name(id)).ok_or_else(|| "bad fabric profile id".into())
+}
+
 /// Publishes new contents without truncating the live directory entry.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -164,9 +178,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+fn is_link(p: &Path) -> bool {
+    if p.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        return p.symlink_metadata().is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            && junction::get_target(p).is_ok();
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn remove_entry(path: &Path) -> std::io::Result<()> {
     let meta = path.symlink_metadata()?;
-    if meta.is_symlink() {
+    if is_link(path) {
         remove_link(path)
     } else if meta.is_dir() {
         fs::remove_dir_all(path)
@@ -182,11 +211,11 @@ fn publish_entries(staged: &[(Option<PathBuf>, PathBuf)]) -> CmdResult<()> {
     let result = (|| -> std::io::Result<()> {
         for (incoming, dest) in staged {
             match dest.symlink_metadata() {
-                Ok(meta) => {
+                Ok(_) => {
                     let dir = temporary_sibling(dest);
                     fs::create_dir(&dir)?;
                     let saved = dir.join(dest.file_name().ok_or_else(|| std::io::Error::other("missing filename"))?);
-                    backups.push((dir, saved.clone(), meta.is_symlink()));
+                    backups.push((dir, saved.clone(), is_link(dest)));
                     fs::rename(dest, &saved)?;
                     moves.push((dest.clone(), saved));
                 }
@@ -382,7 +411,7 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
     std::thread::scope(|sc| {
         let f = &f;
         let hs: Vec<_> = items.iter().map(|i| sc.spawn(move || f(i))).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
     })
 }
 
@@ -500,7 +529,7 @@ fn is_standalone(game: &Path, item: &str) -> bool {
 
 fn item_link(game: &Path, name: &str) -> Option<ItemLink> {
     let item = game.join(name);
-    if !item.is_symlink() {
+    if !is_link(&item) {
         return None;
     }
     let dir = canon(&item);
@@ -563,7 +592,7 @@ fn list_installations() -> CmdResult<Vec<Installation>> {
         let mut linked = vec![];
         let mut unlinked = vec![];
         for d in SHARED_DIRS {
-            if path.join(d).is_symlink() {
+            if is_link(&path.join(d)) {
                 linked.push(d.to_string());
             } else if path.join(d).exists() {
                 unlinked.push(d.to_string());
@@ -640,7 +669,8 @@ async fn list_loader_versions(loader: String, game_version: String) -> CmdResult
         "neoforge" => return neoforge_versions(&game_version).await,
         _ => {}
     }
-    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{game_version}");
+    let segment = url_segment(&game_version)?;
+    let url = format!("https://meta.fabricmc.net/v2/versions/loader/{segment}");
     let list = send_json(http().get(&url)).await?;
     let arr = list.as_array().ok_or("no fabric loaders for this version")?;
     Ok(arr
@@ -739,10 +769,11 @@ fn find_java() -> Option<PathBuf> {
 /// Runs Forge's or NeoForge's own installer headless against the minecraft
 /// folder; returns the launcher version id it made, e.g. "1.20.1-forge-47.2.0".
 async fn install_forge(loader: &str, game: &str, ver: &str, p: &Progress) -> CmdResult<String> {
+    let segment = url_segment(ver)?;
     let (name, url) = if loader == "neoforge" {
-        ("NeoForge", format!("{NEO_MAVEN}/{ver}/neoforge-{ver}-installer.jar"))
+        ("NeoForge", format!("{NEO_MAVEN}/{segment}/neoforge-{segment}-installer.jar"))
     } else {
-        let full = format!("{game}-{ver}");
+        let full = format!("{}-{segment}", url_segment(game)?);
         ("Forge", format!("{FORGE_MAVEN}/{full}/forge-{full}-installer.jar"))
     };
     let work = std::env::temp_dir().join(format!("mim-loader-{}", uuid::Uuid::new_v4()));
@@ -870,11 +901,12 @@ async fn create_in(spec: InstallSpec, p: &Progress) -> CmdResult<()> {
         }
         destinations.push(path);
     }
+    let version_id = install_loader(&spec.loader, &spec.game_version, spec.loader_version, p).await?;
+    let _standards = STANDARDS_WRITE.lock().await;
     let links = spec.standards.iter().map(|r| entry_src(r)).collect::<CmdResult<Vec<_>>>()?;
     let copies = spec.copies.iter().map(|r| entry_src(r)).collect::<CmdResult<Vec<_>>>()?;
     let stds = spec.standards.iter().filter_map(|r| r.split_once('/').map(|(s, _)| s))
         .filter(|s| *s != SHARED).map(standard_dir).collect::<CmdResult<std::collections::BTreeSet<_>>>()?;
-    let version_id = install_loader(&spec.loader, &spec.game_version, spec.loader_version, p).await?;
 
     let mut profiles = read_profiles()?;
     if !profiles["profiles"].is_object() {
@@ -948,18 +980,24 @@ async fn install_loader(loader: &str, game: &str, loader_version: Option<String>
         };
         let url = format!(
             "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
-            game, loader
+            url_segment(game)?, url_segment(&loader)?
         );
         let profile = send_json(http().get(&url)).await?;
-        let id = profile["id"].as_str().ok_or("bad fabric profile json")?.to_string();
-        let vdir = mc_dir().join("versions").join(&id);
+        let id = fabric_profile_id(&profile)?;
+        let mc = mc_dir();
+        let versions = mc.join("versions");
+        if is_link(&versions) && !canon(&versions).starts_with(canon(&mc)) {
+            return Err("Fabric versions folder points outside Minecraft".into());
+        }
+        let vdir = versions.join(id);
+        if is_link(&vdir) { return Err("Fabric version folder is linked".into()); }
         fs::create_dir_all(&vdir).map_err(err)?;
-        fs::write(
-            vdir.join(format!("{id}.json")),
-            serde_json::to_string_pretty(&profile).map_err(err)?,
+        write_atomic(
+            &vdir.join(format!("{id}.json")),
+            &serde_json::to_vec_pretty(&profile).map_err(err)?,
         )
         .map_err(err)?;
-        Ok(id)
+        Ok(id.to_owned())
     } else {
         // vanilla: the launcher fetches the version json itself
         Ok(game.into())
@@ -1030,7 +1068,7 @@ fn merge_and_link(inst: &Path, pairs: &[(PathBuf, String)], tag: &str) -> CmdRes
     })();
     if result.is_err() {
         // If publication completed and only Trash cleanup failed, the new links own the moved contents.
-        if !staged.iter().any(|(_, own)| own.is_symlink()) {
+        if !staged.iter().any(|(_, own)| is_link(own)) {
             let _ = undo_moves(&moves);
         }
         for (link, _) in &staged {
@@ -1044,14 +1082,15 @@ fn merge_and_link(inst: &Path, pairs: &[(PathBuf, String)], tag: &str) -> CmdRes
 /// ones and links them, so nothing is lost. Returns what had to be renamed.
 #[tauri::command(async)]
 fn merge_shared(installation: String, folders: Vec<String>) -> CmdResult<Vec<String>> {
+    let _standards = try_standards_write()?;
     let inst = game_dir(Some(&installation))?;
     let mut pairs = vec![];
     for d in &folders {
         let (own, shared) = (inst.join(d), mc_dir().join(d));
-        if !valid_name(d) || !shareable(d) || d == MERGED || shared.is_symlink() || (shared.exists() && !shared.is_dir()) {
+        if !valid_name(d) || !shareable(d) || d == MERGED || is_link(&shared) || (shared.exists() && !shared.is_dir()) {
             return Err(format!("not a shared folder: {d}"));
         }
-        if own.is_symlink() {
+        if is_link(&own) {
             if links_to(&own, &shared) {
                 continue;
             }
@@ -1111,6 +1150,12 @@ fn images_in(dir: &Path) -> Vec<String> {
 }
 
 /// Hidden, so listing and applying skip it.
+static STANDARDS_WRITE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+fn try_standards_write() -> CmdResult<impl std::ops::Deref<Target = ()>> {
+    STANDARDS_WRITE.try_lock().map_err(|_| "Another Standard update is in progress".into())
+}
+
 const LINKS_FILE: &str = ".mim.json";
 
 /// The built-in standard: the Minecraft folder itself. Everything at its top
@@ -1149,7 +1194,7 @@ fn read_shared_in(dir: &Path) -> Vec<String> {
 
 fn write_shared_in(dir: &Path, items: &[String]) -> CmdResult<()> {
     fs::create_dir_all(dir).map_err(err)?;
-    fs::write(dir.join(SHARED_FILE), serde_json::to_string_pretty(items).map_err(err)?).map_err(err)
+    write_atomic(&dir.join(SHARED_FILE), &serde_json::to_vec_pretty(items).map_err(err)?).map_err(err)
 }
 
 fn shared_item_ok(n: &str) -> bool {
@@ -1164,8 +1209,8 @@ fn live_shared_links() -> Vec<String> {
     for name in installation_names() {
         let inst = installations_dir().join(name);
         let mut links: Vec<PathBuf> =
-            visible_children(&inst).into_iter().map(|(_, p)| p).filter(|p| p.is_symlink()).collect();
-        if !inst.join(MERGED).is_symlink() {
+            visible_children(&inst).into_iter().map(|(_, p)| p).filter(|p| is_link(p)).collect();
+        if !is_link(&inst.join(MERGED)) {
             links_under(&inst.join(MERGED), &mut links);
         }
         for l in links.iter().filter(|l| link_source(l).as_deref() == Some(SHARED)) {
@@ -1280,7 +1325,7 @@ fn valid_dest(d: &str) -> bool {
 fn links_under(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         match e.file_type() {
-            Ok(t) if t.is_symlink() => out.push(e.path()),
+            Ok(_) if is_link(&e.path()) => out.push(e.path()),
             Ok(t) if t.is_dir() => links_under(&e.path(), out),
             _ => {}
         }
@@ -1293,7 +1338,7 @@ fn linked_ancestor(inst: &Path, dest: &Path) -> Option<PathBuf> {
     let mut p = inst.to_path_buf();
     for c in &rel[..rel.len().saturating_sub(1)] {
         p.push(c);
-        if p.is_symlink() {
+        if is_link(&p) {
             return Some(p);
         }
     }
@@ -1371,6 +1416,7 @@ fn new_std_name(n: &str) -> CmdResult<&str> {
 
 #[tauri::command(async)]
 fn ensure_standards_dir() -> CmdResult<String> {
+    let _standards = try_standards_write()?;
     let dir = standards_dir();
     fs::create_dir_all(&dir).map_err(err)?;
     Ok(dir.to_string_lossy().into())
@@ -1378,6 +1424,7 @@ fn ensure_standards_dir() -> CmdResult<String> {
 
 #[tauri::command(async)]
 fn create_standard(name: String) -> CmdResult<String> {
+    let _standards = try_standards_write()?;
     let name = new_std_name(&name)?;
     let d = standards_dir().join(name);
     if d.exists() {
@@ -1390,7 +1437,7 @@ fn create_standard(name: String) -> CmdResult<String> {
 fn write_links(dir: &Path, installations: &[String]) -> CmdResult<()> {
     let text = serde_json::to_string_pretty(&json!({ "installations": installations }))
         .map_err(err)?;
-    fs::write(dir.join(LINKS_FILE), text).map_err(err)
+    write_atomic(&dir.join(LINKS_FILE), text.as_bytes()).map_err(err)
 }
 
 fn add_link(dir: &Path, inst: &str) -> CmdResult<()> {
@@ -1402,13 +1449,13 @@ fn add_link(dir: &Path, inst: &str) -> CmdResult<()> {
 }
 
 fn points_into(p: &Path, dir: &Path) -> bool {
-    p.is_symlink() && fs::canonicalize(p).is_ok_and(|target| target.starts_with(canon(dir)))
+    is_link(p) && fs::canonicalize(p).is_ok_and(|target| target.starts_with(canon(dir)))
 }
 
 /// `link` is a symlink that ends up at `src` (however the link was written,
 /// e.g. Essential's relative ones).
 fn links_to(link: &Path, src: &Path) -> bool {
-    link.is_symlink() && fs::canonicalize(link).is_ok_and(|target| fs::canonicalize(src).is_ok_and(|s| target == s))
+    is_link(link) && fs::canonicalize(link).is_ok_and(|target| fs::canonicalize(src).is_ok_and(|s| target == s))
 }
 
 /// "PvP/1.21.10/config" -> "config", "PvP/options.txt" -> "options.txt"
@@ -1462,7 +1509,7 @@ fn linked_entries(inst: &Path, entries: &[StandardEntry]) -> Vec<String> {
 fn links_of(inst: &Path, std: &str) -> Vec<PathBuf> {
     let mut all = vec![];
     for (_, p) in visible_children(inst) {
-        if p.is_symlink() {
+        if is_link(&p) {
             all.push(p);
         } else if p.is_dir() {
             links_under(&p, &mut all);
@@ -1569,6 +1616,7 @@ fn link_standard(
     rel_paths: Vec<String>,
     replace: bool,
 ) -> CmdResult<Vec<String>> {
+    let _standards = try_standards_write()?;
     let std = if name == SHARED { None } else { Some(standard_dir(&name)?) };
     let inst = game_dir(Some(&installation))?;
     let pairs = rel_paths.iter().map(|r| entry_of(&name, r)).collect::<CmdResult<Vec<_>>>()?;
@@ -1615,7 +1663,7 @@ fn folder_in_way(inst: &Path, src: &Path, folder: &str) -> Vec<String> {
     if links_to(&dir, src) {
         return vec![];
     }
-    if dir.is_symlink() {
+    if is_link(&dir) {
         return vec![folder.to_string()];
     }
     let mut items = vec![];
@@ -1652,6 +1700,7 @@ fn link_folder_in(inst: &Path, src: &Path, folder: &str, replace: bool) -> CmdRe
 /// Links a whole config folder, so new files in it are shared too.
 #[tauri::command(async)]
 fn link_folder(name: String, installation: String, folder: String, rel_paths: Vec<String>, replace: bool) -> CmdResult<Vec<String>> {
+    let _standards = try_standards_write()?;
     let src = folder_src(&name, &folder, &rel_paths)?;
     let inst = game_dir(Some(&installation))?;
     let dest = inst.join(&folder);
@@ -1685,6 +1734,7 @@ fn unlink_standard(
     keep: bool,
     rel_paths: Option<Vec<String>>,
 ) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let inst = game_dir(Some(&installation))?;
     let mut links = vec![];
     match &rel_paths {
@@ -1747,7 +1797,7 @@ fn link_state(inst: &Path, src: &Path, name: &str) -> (LinkState, PathBuf) {
     let depth = dest.strip_prefix(&link).map_or(0, |r| r.iter().count());
     let state = if src.ancestors().nth(depth).is_some_and(|s| links_to(&link, s)) {
         "linked"
-    } else if link.is_symlink() {
+    } else if is_link(&link) {
         "other"
     } else if link.symlink_metadata().is_ok() {
         "own"
@@ -1814,6 +1864,7 @@ fn link_states(name: String, installation: String, rel_paths: Vec<String>) -> Cm
 /// Where it already has one: returned, and nothing changes unless `replace`.
 #[tauri::command(async)]
 fn share_config(installation: String, standard: String, names: Vec<String>, replace: bool) -> CmdResult<Vec<String>> {
+    let _standards = try_standards_write()?;
     let names: Vec<String> = names.iter().map(|n| format!("{MERGED}/{n}")).collect();
     let std = standard_dir(&standard)?;
     let blocked = share_in(&game_dir(Some(&installation))?, &std, &names, replace)?;
@@ -1837,6 +1888,7 @@ fn add_to_standard(
     replace: bool,
     merge: bool,
 ) -> CmdResult<Vec<String>> {
+    let _standards = try_standards_write()?;
     let shared = standard == SHARED;
     let std = if shared { mc_dir() } else { standard_dir(&standard)? };
     let here = game_dir(from.as_deref())?;
@@ -1872,7 +1924,7 @@ fn add_to_standard(
 fn add_linked(inst: &Path, std: &Path, names: &[String], replace: bool, merge: bool, tag: &str) -> CmdResult<Vec<String>> {
     let (dirs, rest): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| {
         let own = inst.join(n);
-        merge && own.is_dir() && !own.is_symlink() && std.join(n).is_dir()
+        merge && own.is_dir() && !is_link(&own) && std.join(n).is_dir()
     });
     let blocked = share_in(inst, std, &rest, replace)?;
     if !blocked.is_empty() && !replace {
@@ -1989,6 +2041,7 @@ fn free_entries(insts: &[PathBuf], pairs: &[(PathBuf, String)], keep: bool) -> C
 /// Trash; Shared's stay in the Minecraft folder and just leave its list.
 #[tauri::command(async)]
 fn remove_from_standard(name: String, rel_paths: Vec<String>, keep: bool) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let shared = name == SHARED;
     let (mut pairs, mut gone) = (vec![], vec![]);
     for r in &rel_paths {
@@ -2029,6 +2082,7 @@ fn remove_from_standard(name: String, rel_paths: Vec<String>, keep: bool) -> Cmd
 /// Gives an installation its own copy of standard entries instead of a link.
 #[tauri::command(async)]
 fn copy_standard(name: String, installation: String, rel_paths: Vec<String>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let inst = game_dir(Some(&installation))?;
     for r in &rel_paths {
         let (src, dest) = entry_of(&name, r)?;
@@ -2051,7 +2105,7 @@ fn copy_entry(inst: &Path, src: &Path, name: &str) -> CmdResult<()> {
     if linked_ancestor(inst, &dest).is_some() {
         return Err(format!("{name} is inside a linked folder — unlink that first"));
     }
-    if !dest.is_symlink() && dest.is_file() && src.is_file() {
+    if !is_link(&dest) && dest.is_file() && src.is_file() {
         if fs::read(&dest).map_err(err)? == fs::read(src).map_err(err)? {
             return Ok(());
         }
@@ -2075,7 +2129,7 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
         if linked_ancestor(std, &dst).is_some() {
             return Err(format!("{n} is inside a linked Standard folder"));
         }
-        if own.is_symlink() && !links_to(&own, &dst) {
+        if is_link(&own) && !links_to(&own, &dst) {
             return Err(format!("{n} is already linked from somewhere else"));
         }
         if dst.symlink_metadata().is_ok() && !links_to(&own, &dst) {
@@ -2116,13 +2170,14 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
 fn list_items(from: Option<String>) -> CmdResult<Vec<(String, bool)>> {
     Ok(visible_children(&game_dir(from.as_deref())?)
         .into_iter()
-        .filter(|(n, p)| shareable(n) && !p.is_symlink())
+        .filter(|(n, p)| shareable(n) && !is_link(p))
         .map(|(n, p)| (n, p.is_dir()))
         .collect())
 }
 
 #[tauri::command(async)]
 fn delete_standard(name: String) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     if name == SHARED {
         return Err("The Shared standard is the Minecraft folder itself".into());
     }
@@ -2142,6 +2197,7 @@ fn delete_standard(name: String) -> CmdResult<()> {
 /// If a link can't be remade, everything goes back as it was.
 #[tauri::command(async)]
 fn rename_standard(name: String, new_name: String) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     if name == SHARED {
         return Err("The Shared standard can't be renamed".into());
     }
@@ -2219,7 +2275,7 @@ fn copy_of(installation: &str, inst: &Path, p: &Path, is_dir: bool) -> Option<In
         return None;
     }
     // the item itself, or a folder on the way (the old whole-config/ links)
-    let linked = p.is_symlink() || linked_ancestor(inst, p).is_some();
+    let linked = is_link(p) || linked_ancestor(inst, p).is_some();
     let link = linked.then(|| link_source(p).unwrap_or_else(|| "elsewhere".into()));
     let (hash, names) = if is_dir {
         (String::new(), visible_children(p).into_iter().map(|(n, _)| n).collect())
@@ -2302,7 +2358,7 @@ fn link_target_revision(name: String, mut dests: Vec<String>) -> CmdResult<Strin
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => digest.update(b"\0missing"),
             Err(e) => return Err(err(e)),
-            Ok(meta) if meta.is_symlink() => {
+            Ok(_) if is_link(&path) => {
                 digest.update(b"\0link");
                 digest.update(fs::read_link(&path).map_err(err)?.as_os_str().as_encoded_bytes());
                 if path.is_file() {
@@ -2355,6 +2411,7 @@ fn adopt_in(std: &Path, src: &Path, dest: &str) -> CmdResult<()> {
 /// Trash, unless the content is the same.
 #[tauri::command(async)]
 fn adopt_text(standard: String, dest: String, text: String) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     adopt_text_in(&standard_dir(&standard)?, &dest, &text)
 }
 
@@ -2376,13 +2433,12 @@ fn adopt_text_in(std: &Path, dest: &str, text: &str) -> CmdResult<()> {
 }
 
 /// Puts one installation's copy of a file (the one picked to keep) into a standard.
-/// The path must be in an installation, but may be a link to anywhere.
+/// The entry must be in an installation and its target must stay inside Minecraft.
 #[tauri::command(async)]
 fn adopt_file(standard: String, source: String, dest: String) -> CmdResult<()> {
-    let src = PathBuf::from(&source);
-    if !src.starts_with(installations_dir()) || src.components().any(|c| c == std::path::Component::ParentDir) {
-        return Err("not a file in an installation".into());
-    }
+    let _standards = try_standards_write()?;
+    let src = entry_inside(&installations_dir(), &source)?;
+    inside_mc(src.to_str().ok_or("invalid source path")?)?;
     adopt_in(&standard_dir(&standard)?, &src, &dest)
 }
 
@@ -2538,7 +2594,7 @@ fn list_packs(installation: Option<String>) -> CmdResult<PackList> {
     packs.sort_by_key(|p| p.file.to_lowercase());
     Ok(PackList {
         dir: dir.to_string_lossy().into(),
-        linked: dir.is_symlink(),
+        linked: is_link(&dir),
         enabled: pack_order(&game)
             .iter()
             .rev()
@@ -2552,6 +2608,7 @@ fn list_packs(installation: Option<String>) -> CmdResult<PackList> {
 /// "vanilla" and mod-provided ones stay underneath, as Minecraft expects.
 #[tauri::command(async)]
 fn set_packs(installation: Option<String>, enabled: Vec<String>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     set_packs_in(&scope_dir(installation.as_deref())?, &enabled)
 }
 
@@ -2578,6 +2635,7 @@ fn set_packs_in(game: &Path, enabled: &[String]) -> CmdResult<()> {
 
 #[tauri::command(async)]
 fn add_packs(installation: Option<String>, files: Vec<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     copy_in(&scope_dir(installation.as_deref())?.join("resourcepacks"), &files, ".zip")
 }
 
@@ -2632,7 +2690,7 @@ fn list_config(installation: Option<String>) -> CmdResult<ConfigOverview> {
             modified: modified_secs(p),
             linked: stds.as_ref().and_then(|s| {
                 Some(fs::canonicalize(p).ok()?.strip_prefix(s).ok()?.iter().next()?.to_string_lossy().into())
-            }).or_else(|| p.is_symlink().then(|| link_source(p)).flatten()),
+            }).or_else(|| is_link(p).then(|| link_source(p)).flatten()),
         })
         .collect();
     files.sort_by_key(|f| f.rel.to_lowercase());
@@ -2695,6 +2753,7 @@ fn config_text(p: &Path, bytes: &[u8]) -> CmdResult<String> {
 
 #[tauri::command(async)]
 fn write_config(path: String, text: String, expected: Option<String>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let _guard = CONFIG_WRITES.lock().map_err(err)?;
     let p = inside_mc(&path)?;
     if !is_text_config(&p) || !p.is_file() {
@@ -2768,6 +2827,7 @@ fn prepare_merge(draft: MergeDraft) -> CmdResult<PreparedMerge> {
 /// Prepare every result from the original files before changing any of them.
 #[tauri::command(async)]
 fn write_merged(drafts: Vec<MergeDraft>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let _guard = CONFIG_WRITES.lock().map_err(err)?;
     let _options = OPTIONS_WRITE.lock().map_err(err)?;
     let _servers = SERVER_WRITE.lock().map_err(err)?;
@@ -2814,9 +2874,10 @@ fn write_merged(drafts: Vec<MergeDraft>) -> CmdResult<()> {
 #[tauri::command(async)]
 fn delete_installation(name: String, remove_profile: bool) -> CmdResult<()> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     let inst = game_dir(Some(&name))?;
-    if inst.is_symlink() {
+    if is_link(&inst) {
         return Err("Unlink this installation folder before deleting it".into());
     }
     if !remove_profile {
@@ -2856,7 +2917,7 @@ fn new_inst_name(n: &str) -> CmdResult<&str> {
 /// and standards stay linked instead of being copied in.
 fn copy_keep_links(src: &Path, dst: &Path) -> std::io::Result<()> {
     let ft = src.symlink_metadata()?.file_type();
-    if ft.is_symlink() || (cfg!(windows) && fs::read_link(src).is_ok()) {
+    if is_link(src) {
         symlink(fs::read_link(src)?, dst)
     } else if ft.is_dir() {
         fs::create_dir(dst)?;
@@ -2875,6 +2936,7 @@ fn copy_keep_links(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[tauri::command(async)]
 fn duplicate_installation(name: String, new_name: String) -> CmdResult<()> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     let new = new_inst_name(&new_name)?;
     let old = game_dir(Some(&name))?;
@@ -2926,6 +2988,7 @@ fn duplicate_installation(name: String, new_name: String) -> CmdResult<()> {
 #[tauri::command(async)]
 fn rename_installation(name: String, new_name: String) -> CmdResult<()> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     let new = new_inst_name(&new_name)?;
     if new == name {
@@ -2934,7 +2997,7 @@ fn rename_installation(name: String, new_name: String) -> CmdResult<()> {
     let old = game_dir(Some(&name))?;
     let dest = installations_dir().join(new);
     // "pack" -> "Pack" is the same folder on macOS and Windows
-    if dest.symlink_metadata().is_ok() && new.to_lowercase() != name.to_lowercase() {
+    if dest.symlink_metadata().is_ok() && canon(&dest) != canon(&old) {
         return Err(format!("\"{new}\" already exists"));
     }
     let mc = mc_dir();
@@ -2948,35 +3011,58 @@ fn rename_installation(name: String, new_name: String) -> CmdResult<()> {
             found = true;
         }
     }
-    fs::rename(&old, &dest).map_err(err)?;
-    if found {
-        if let Err(e) = write_profiles(&profiles) {
-            let _ = fs::rename(&dest, &old); // keep folder and launcher in step
-            return Err(e);
-        }
-    }
-    // raw lists: read_links would drop the old name, it no longer exists
+    let mut links = vec![];
     for (_, std) in visible_children(&standards_dir()) {
         let file = std.join(LINKS_FILE);
-        let Some(mut v) = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else {
-            continue;
+        let original = match fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(err(e)),
         };
-        let list: Vec<String> =
-            strs(&v["installations"]).into_iter().map(|n| if n == name { new.to_string() } else { n }).collect();
-        if v["installations"] != json!(list) {
-            v["installations"] = json!(list);
-            fs::write(&file, serde_json::to_string_pretty(&v).map_err(err)?).map_err(err)?;
+        // read_links filters names against the filesystem and drops stale entries.
+        let mut v: Value = serde_json::from_slice(&original).map_err(err)?;
+        let list = strs(&v["installations"]);
+        if list.iter().any(|n| n == &name) {
+            v["installations"] = json!(list.into_iter().map(|n| if n == name { new.to_owned() } else { n }).collect::<Vec<_>>());
+            let updated = serde_json::to_vec_pretty(&v).map_err(err)?;
+            links.push((file, original, updated));
         }
+    }
+    fs::rename(&old, &dest).map_err(err)?;
+    let mut written = 0;
+    let result = (|| {
+        for (file, _, updated) in &links {
+            write_atomic(file, updated).map_err(err)?;
+            written += 1;
+        }
+        // Publish the atomic launcher update last so it needs no rollback.
+        if found { write_profiles(&profiles)?; }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let mut restored = true;
+        for (file, original, _) in links[..written].iter().rev() {
+            restored &= write_atomic(file, original).is_ok();
+        }
+        restored &= fs::rename(&dest, &old).is_ok();
+        return Err(if restored { e } else { format!("{e}. Installation rename rollback was incomplete.") });
     }
     Ok(())
 }
 
 #[tauri::command]
 fn reveal_path(path: String, select: bool) -> CmdResult<()> {
+    let root = mc_dir();
+    let path = if Path::new(&path) == root {
+        root
+    } else {
+        entry_inside(&root, &path)?
+    };
     if select {
         tauri_plugin_opener::reveal_item_in_dir(&path).map_err(err)
     } else {
-        tauri_plugin_opener::open_path(&path, None::<&str>).map_err(err)
+        let target = inside_mc(path.to_str().ok_or("invalid path")?)?;
+        tauri_plugin_opener::open_path(&target, None::<&str>).map_err(err)
     }
 }
 
@@ -3086,7 +3172,7 @@ fn root_entries(root: &Path, cat: &str) -> Vec<PathBuf> {
             rd.flatten()
                 .filter(|e| e.file_name() != ".DS_Store")
                 // a link (Links drawer) points at shared data, never purge through it
-                .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+                .filter(|e| !is_link(&e.path()))
                 .filter(|e| category(&e.file_name().to_string_lossy()) == cat)
                 .map(|e| e.path())
                 .collect()
@@ -3207,14 +3293,14 @@ fn make_thumb(src: &Path, cache_dir: &Path) -> CmdResult<Vec<u8>> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 84)
         .encode_image(&thumb)
         .map_err(err)?;
-    let _ = fs::create_dir_all(cache_dir).and_then(|_| fs::write(&cache, &buf));
+    let _ = fs::create_dir_all(cache_dir).and_then(|_| write_atomic(&cache, &buf));
     Ok(buf)
 }
 
 /// `dir/name`, or `dir/stem-N.ext` if that's taken.
 fn free_path(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
-    if !p.exists() {
+    if p.symlink_metadata().is_err() {
         return p;
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -3223,7 +3309,7 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
     };
     (1..)
         .map(|n| dir.join(format!("{stem}-{n}{ext}")))
-        .find(|p| !p.exists())
+        .find(|p| p.symlink_metadata().is_err())
         .unwrap()
 }
 
@@ -3245,6 +3331,7 @@ fn list_logs(installation: Option<String>) -> CmdResult<Vec<LogEntry>> {
 
 #[tauri::command(async)]
 fn sort_logs(installation: Option<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     sort_logs_in(&scope_dir(installation.as_deref())?).map_err(err)
 }
 
@@ -3252,16 +3339,33 @@ fn sort_logs(installation: Option<String>) -> CmdResult<usize> {
 #[tauri::command(async)]
 fn read_log(path: String) -> CmdResult<String> {
     let p = inside_mc(&path)?;
-    let bytes = if p.extension().is_some_and(|e| e == "gz") {
-        use std::io::Read;
-        let mut v = vec![];
-        flate2::read::MultiGzDecoder::new(fs::File::open(&p).map_err(err)?).read_to_end(&mut v).map_err(err)?;
-        v
-    } else {
-        fs::read(&p).map_err(err)?
-    };
+    use std::io::{Read, Seek, SeekFrom};
     const MAX: usize = 2 * 1024 * 1024;
-    let start = bytes.len().saturating_sub(MAX);
+    let mut file = fs::File::open(&p).map_err(err)?;
+    let (bytes, truncated) = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
+        let mut decoder = flate2::read::MultiGzDecoder::new(file);
+        let mut tail = std::collections::VecDeque::with_capacity(MAX);
+        let mut chunk = [0; 64 * 1024];
+        let mut truncated = false;
+        loop {
+            let n = decoder.read(&mut chunk).map_err(err)?;
+            if n == 0 { break; }
+            let discard = (tail.len() + n).saturating_sub(MAX);
+            truncated |= discard != 0;
+            tail.drain(..discard);
+            tail.extend(&chunk[..n]);
+        }
+        (Vec::from(tail), truncated)
+    } else {
+        let offset = file.metadata().map_err(err)?.len().saturating_sub(MAX as u64);
+        file.seek(SeekFrom::Start(offset)).map_err(err)?;
+        let mut bytes = Vec::new();
+        file.take(MAX as u64).read_to_end(&mut bytes).map_err(err)?;
+        (bytes, offset != 0)
+    };
+    let start = if truncated {
+        bytes.iter().position(|b| b & 0xc0 != 0x80).unwrap_or(bytes.len())
+    } else { 0 };
     Ok(String::from_utf8_lossy(&bytes[start..]).into())
 }
 
@@ -3282,6 +3386,7 @@ fn log_items(root: &Path) -> Vec<PathBuf> {
 
 #[tauri::command(async)]
 fn purge_logs(installation: Option<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     let t = log_items(&scope_dir(installation.as_deref())?);
     if !t.is_empty() {
         trash::delete_all(&t).map_err(err)?;
@@ -3325,6 +3430,7 @@ async fn folder_overview(installation: Option<String>) -> CmdResult<Vec<FolderIt
 
 #[tauri::command(async)]
 fn purge_cache(installation: Option<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     let t = root_entries(&game_dir(installation.as_deref())?, "cache");
     if !t.is_empty() {
         trash::delete_all(&t).map_err(err)?;
@@ -3535,9 +3641,10 @@ fn nbt_bytes(p: &Path) -> CmdResult<(Packed, Vec<u8>)> {
     unpack_nbt(&fs::read(p).map_err(err)?)
 }
 
+const MAX_NBT_BYTES: u64 = 32 << 20;
+
 fn unpack_nbt(raw: &[u8]) -> CmdResult<(Packed, Vec<u8>)> {
     use std::io::Read;
-    const MAX: u64 = 32 << 20;
     let packed = match raw {
         [0x1f, 0x8b, ..] => Packed::Gzip,
         [0x78, b, ..] if (0x7800u16 | *b as u16).is_multiple_of(31) => Packed::Zlib,
@@ -3545,11 +3652,11 @@ fn unpack_nbt(raw: &[u8]) -> CmdResult<(Packed, Vec<u8>)> {
     };
     let mut v = vec![];
     let n = match packed {
-        Packed::Gzip => flate2::read::MultiGzDecoder::new(&raw[..]).take(MAX + 1).read_to_end(&mut v),
-        _ => flate2::read::ZlibDecoder::new(&raw[..]).take(MAX + 1).read_to_end(&mut v),
+        Packed::Gzip => flate2::read::MultiGzDecoder::new(&raw[..]).take(MAX_NBT_BYTES + 1).read_to_end(&mut v),
+        _ => flate2::read::ZlibDecoder::new(&raw[..]).take(MAX_NBT_BYTES + 1).read_to_end(&mut v),
     }
     .map_err(err)?;
-    if n as u64 > MAX {
+    if n as u64 > MAX_NBT_BYTES {
         return Err("That file is too big to compare here".into());
     }
     Ok((packed, v))
@@ -3748,9 +3855,11 @@ fn nbt_merge(
 fn read_nbt_gz(p: &Path) -> Option<Value> {
     use std::io::Read;
     let mut buf = vec![];
-    flate2::read::GzDecoder::new(fs::File::open(p).ok()?)
+    let len = flate2::read::MultiGzDecoder::new(fs::File::open(p).ok()?)
+        .take(MAX_NBT_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
+    if len as u64 > MAX_NBT_BYTES { return None; }
     nbt_root(&buf)
 }
 
@@ -3897,7 +4006,7 @@ struct OptionsSource {
 }
 
 fn options_source(label: String, kind: &'static str, p: PathBuf) -> OptionsSource {
-    let link = p.is_symlink().then(|| link_source(&p).unwrap_or_else(|| "elsewhere".into()));
+    let link = is_link(&p).then(|| link_source(&p).unwrap_or_else(|| "elsewhere".into()));
     OptionsSource {
         label,
         kind,
@@ -3970,16 +4079,13 @@ fn options_path(path: &str) -> CmdResult<PathBuf> {
 
 #[tauri::command(async)]
 fn read_options(path: String) -> CmdResult<Vec<(String, String)>> {
-    let p = options_path(&path)?;
-    if !p.exists() {
-        return Ok(vec![]);
-    }
-    Ok(parse_options(&fs::read_to_string(&p).map_err(err)?))
+    read_option_entries(&options_path(&path)?)
 }
 
 /// Rewrites options.txt, keeping the previous version as options.txt.bak.
 #[tauri::command(async)]
 fn write_options(path: String, entries: Vec<(String, String)>, expected: Option<Vec<(String, String)>>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let _guard = OPTIONS_WRITE.lock().map_err(err)?;
     let p = options_path(&path)?;
     if let Some(expected) = expected {
@@ -3995,7 +4101,8 @@ static OPTIONS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn read_option_entries(p: &Path) -> CmdResult<Vec<(String, String)>> {
     match fs::read_to_string(p) {
         Ok(text) => Ok(parse_options(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(vec![]),
         Err(e) => Err(err(e)),
     }
 }
@@ -4003,15 +4110,20 @@ fn read_option_entries(p: &Path) -> CmdResult<Vec<(String, String)>> {
 fn write_options_at(p: &Path, entries: &[(String, String)]) -> CmdResult<()> {
     let mut text = String::new();
     for (k, v) in entries {
-        if k.is_empty() || k.contains([':', '\n']) || v.contains('\n') {
+        if k.is_empty() || k.contains([':', '\n', '\r']) || v.contains(['\n', '\r']) {
             return Err(format!("invalid option \"{k}\""));
         }
         text.push_str(&format!("{k}:{v}\n"));
     }
-    if p.exists() {
-        write_atomic(&p.with_extension("txt.bak"), &fs::read(p).map_err(err)?).map_err(err)?;
+    let target = match p.symlink_metadata() {
+        Ok(_) if is_link(p) => fs::canonicalize(p).map_err(err)?,
+        Ok(_) => p.to_path_buf(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => p.to_path_buf(),
+        Err(e) => return Err(err(e)),
+    };
+    if target.symlink_metadata().is_ok() {
+        write_atomic(&target.with_extension("txt.bak"), &fs::read(&target).map_err(err)?).map_err(err)?;
     }
-    let target = if p.is_symlink() { fs::canonicalize(p).map_err(err)? } else { p.to_path_buf() };
     write_atomic(&target, text.as_bytes()).map_err(err)
 }
 
@@ -4051,7 +4163,7 @@ fn parse_servers(bytes: &[u8]) -> Option<Vec<Server>> {
         extra.retain(|(key, _)| !matches!(key.as_slice(), b"name" | b"ip" | b"icon" | b"acceptTextures" | b"hidden"));
         let s = nbt_payload(10, &mut item, 0)?;
         Some(Server {
-            name: s["name"].as_str()?.into(),
+            name: s["name"].as_str().unwrap_or_default().into(),
             ip: s["ip"].as_str()?.into(),
             icon: s["icon"].as_str().map(String::from),
             accept_textures: s["acceptTextures"].as_i64(),
@@ -4068,7 +4180,7 @@ fn parse_servers(bytes: &[u8]) -> Option<Vec<Server>> {
 fn server_bytes(p: &Path) -> CmdResult<Option<Vec<u8>>> {
     match fs::read(p) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_link(&p) => Ok(None),
         Err(e) => Err(format!("Couldn't read {}: {e}", p.display())),
     }
 }
@@ -4210,6 +4322,7 @@ fn list_servers() -> Vec<ServerList> {
 /// Saves the list the way Minecraft does: current file becomes servers.dat_old.
 #[tauri::command(async)]
 fn write_servers(installation: Option<String>, servers: Vec<Server>, expected: Option<Vec<Server>>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let dir = scope_dir(installation.as_deref())?;
     let _guard = SERVER_WRITE.lock().map_err(err)?;
     if let Some(expected) = expected {
@@ -4234,7 +4347,7 @@ fn store_servers(dir: &Path, servers: &[Server]) -> CmdResult<()> {
         v
     };
     let current = server_bytes(&p)?;
-    let target = if p.is_symlink() { fs::canonicalize(&p).map_err(err)? } else { p.clone() };
+    let target = if is_link(&p) { fs::canonicalize(&p).map_err(err)? } else { p.clone() };
     if let Some(bytes) = &current {
         let prior = parse_servers(bytes).ok_or("The server list is damaged. Restore a usable backup first.")?;
         if sorted(&prior) != sorted(servers) {
@@ -4297,7 +4410,7 @@ fn set_servers_archived_in(dir: &Path, servers: &[Server], archived: bool) -> Cm
     } else {
         let cur = dir.join("servers.dat");
         let current = server_bytes(&cur)?;
-        let target = if cur.is_symlink() { fs::canonicalize(&cur).map_err(err)? } else { cur };
+        let target = if is_link(&cur) { fs::canonicalize(&cur).map_err(err)? } else { cur };
         for server in servers {
             active.push(take_server(&mut stored, server)?);
         }
@@ -4323,16 +4436,19 @@ fn set_server_archived_in(dir: &Path, server: &Server, archived: bool) -> CmdRes
 
 #[tauri::command(async)]
 fn set_server_archived(installation: Option<String>, server: Server, archived: bool) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     set_servers_archived_in(&scope_dir(installation.as_deref())?, &[server], archived)
 }
 
 #[tauri::command(async)]
 fn set_servers_archived(installation: Option<String>, servers: Vec<Server>, archived: bool) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     set_servers_archived_in(&scope_dir(installation.as_deref())?, &servers, archived)
 }
 
 #[tauri::command(async)]
 fn delete_archived_server(installation: Option<String>, server: Server) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     let _guard = SERVER_WRITE.lock().map_err(err)?;
     let dir = scope_dir(installation.as_deref())?;
     let mut stored = read_archived(&dir)?;
@@ -4343,6 +4459,7 @@ fn delete_archived_server(installation: Option<String>, server: Server) -> CmdRe
 /// Swaps servers.dat and servers.dat_old, so a restore can itself be undone.
 #[tauri::command(async)]
 fn restore_servers_backup(installation: Option<String>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     restore_servers_in(&scope_dir(installation.as_deref())?)
 }
 
@@ -4353,7 +4470,7 @@ fn restore_servers_in(dir: &Path) -> CmdResult<()> {
     let backup = server_bytes(&old)?.ok_or("No backup to restore")?;
     parse_servers(&backup).ok_or("The server backup is damaged")?;
     let current = server_bytes(&cur)?;
-    let target = if cur.is_symlink() { fs::canonicalize(&cur).map_err(err)? } else { cur };
+    let target = if is_link(&cur) { fs::canonicalize(&cur).map_err(err)? } else { cur };
     if let Some(bytes) = current.filter(|bytes| parse_servers(bytes).is_some()) {
         write_atomic(&old, &bytes).map_err(err)?;
         if let Err(e) = write_atomic(&target, &backup) {
@@ -4430,15 +4547,30 @@ fn plain_text(v: &Value) -> String {
 
 /// Server List Ping (what the multiplayer screen does).
 // ponytail: no SRV lookup, so servers that rely on SRV records show offline
+fn ping_address(address: &str) -> std::io::Result<(&str, u16)> {
+    let address = address.trim();
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid server address");
+    let (host, suffix) = if let Some(bracketed) = address.strip_prefix('[') {
+        let (host, rest) = bracketed.split_once(']').ok_or_else(invalid)?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() { return Err(invalid()); }
+        (host, if rest.is_empty() { None } else { Some(rest.strip_prefix(':').ok_or_else(invalid)?) })
+    } else if address.parse::<std::net::Ipv6Addr>().is_ok() {
+        (address, None)
+    } else if let Some((host, port)) = address.split_once(':') {
+        (host, Some(port))
+    } else {
+        (address, None)
+    };
+    if host.is_empty() || host.contains(['[', ']']) { return Err(invalid()); }
+    let port = suffix.map_or(Ok(25565), str::parse).map_err(|_| invalid())?;
+    Ok((host, port))
+}
+
 fn ping(address: &str) -> std::io::Result<Ping> {
     use std::io::{Read, Write};
     use std::net::ToSocketAddrs;
     use std::time::{Duration, Instant};
-    let address = address.trim();
-    let (host, port) = match address.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().unwrap()),
-        _ => (address, 25565),
-    };
+    let (host, port) = ping_address(address)?;
     let addr = (host, port)
         .to_socket_addrs()?
         .next()
@@ -4503,7 +4635,47 @@ fn find_world(dir: &Path) -> Option<PathBuf> {
 /// Copies a world folder or .zip into a saves folder. Returns the new folder name.
 #[tauri::command(async)]
 fn import_world(source: String, installation: Option<String>) -> CmdResult<String> {
+    let _standards = try_standards_write()?;
     import_world_into(&scope_dir(installation.as_deref())?.join("saves"), &source)
+}
+
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_WORLD_ENTRY: u64 = 1 << 30;
+const MAX_WORLD_BYTES: u64 = 8 << 30;
+const MAX_OVERRIDE_ENTRY: u64 = 256 << 20;
+const MAX_OVERRIDE_BYTES: u64 = 2 << 30;
+
+fn copy_archive_entry(
+    entry: impl std::io::Read, target: &Path, declared: u64, per_entry: u64, remaining: &mut u64,
+) -> CmdResult<()> {
+    let limit = per_entry.min(*remaining);
+    if declared > limit { return Err("Archive exceeds the extraction size limit".into()); }
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(err)?;
+    let written = std::io::copy(&mut entry.take(limit + 1), &mut out).map_err(err)?;
+    if written > limit { return Err("Archive exceeds the extraction size limit".into()); }
+    *remaining -= written;
+    Ok(())
+}
+
+fn extract_world(src: &Path, into: &Path) -> CmdResult<()> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(src).map_err(err)?).map_err(err)?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES { return Err("Too many entries in world archive".into()); }
+    fs::create_dir(into).map_err(err)?;
+    let mut remaining = MAX_WORLD_BYTES;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i).map_err(err)?;
+        let name = entry.name().map_err(err)?;
+        if entry.is_symlink() { return Err("World archives cannot contain symbolic links".into()); }
+        let dest = safe_join(into, if entry.is_dir() { name.trim_end_matches('/') } else { &name })?;
+        if entry.is_dir() {
+            fs::create_dir_all(&dest).map_err(err)?;
+        } else {
+            fs::create_dir_all(dest.parent().ok_or("Missing world entry parent")?).map_err(err)?;
+            let size = entry.size();
+            copy_archive_entry(entry, &dest, size, MAX_WORLD_ENTRY, &mut remaining)?;
+        }
+    }
+    Ok(())
 }
 
 fn import_world_into(saves: &Path, source: &str) -> CmdResult<String> {
@@ -4515,10 +4687,9 @@ fn import_world_into(saves: &Path, source: &str) -> CmdResult<String> {
     let world = if src.is_dir() {
         find_world(&src)
     } else {
-        let unzip = || zip::ZipArchive::new(fs::File::open(&src)?)?.extract(&tmp);
-        if unzip().is_err() {
+        if let Err(e) = extract_world(&src, &tmp) {
             let _ = fs::remove_dir_all(&tmp);
-            return Err("couldn't unzip that file".into());
+            return Err(format!("Couldn't unzip that file: {e}"));
         }
         find_world(&tmp)
     };
@@ -4557,6 +4728,7 @@ fn backup_world(path: String, dest: String) -> CmdResult<()> {
 /// Goes through a .part file, so a failure can't damage an older backup at `dest`.
 fn zip_dir(dir: &Path, dest: &Path) -> zip::result::ZipResult<()> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
     if fs::canonicalize(parent)?.starts_with(fs::canonicalize(dir)?) {
         return Err(std::io::Error::other("Save the backup outside the world directory").into());
     }
@@ -4590,6 +4762,7 @@ fn write_zip(dir: &Path, dest: &Path) -> zip::result::ZipResult<()> {
 /// Moves a world, mod, or screenshot to the Trash — nothing else.
 #[tauri::command(async)]
 fn trash_item(path: String) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     trash::delete(release_item(&mc_dir(), &path)?).map_err(err)
 }
 
@@ -4598,7 +4771,7 @@ fn trash_item(path: String) -> CmdResult<()> {
 /// Removing a link itself leaves the original alone.
 fn release_item(mc: &Path, path: &str) -> CmdResult<PathBuf> {
     let p = trash_target(mc, path)?;
-    if !p.is_symlink() {
+    if !is_link(&p) {
         let (Some(name), Some(folder)) = (p.file_name(), p.parent().and_then(|d| d.file_name())) else {
             return Err("bad path".into());
         };
@@ -4638,7 +4811,7 @@ fn shared_with_in(mc: &Path, paths: &[String], follow_links: bool) -> Vec<String
     for p in paths.iter().map(Path::new) {
         let (Some(name), Some(parent)) = (p.file_name(), p.parent()) else { continue };
         let (Some(folder), Some(own)) = (parent.file_name(), parent.parent().map(canon)) else { continue };
-        let link = p.is_symlink();
+        let link = is_link(&p);
         // the same folder entry (what release_item removes), or the same file behind it
         let (entry, real) = (canon(parent).join(name), canon(p));
         let others: Vec<_> = games
@@ -4651,7 +4824,7 @@ fn shared_with_in(mc: &Path, paths: &[String], follow_links: bool) -> Vec<String
             })
             .map(|(n, _)| n.clone())
             .collect();
-        if others.is_empty() && ((link && follow_links) || parent.is_symlink()) {
+        if others.is_empty() && ((link && follow_links) || is_link(&parent)) {
             who.insert("the linked standard".to_string());
         }
         who.extend(others);
@@ -4776,15 +4949,58 @@ const MOD_META: [&str; 4] = [
 ];
 
 /// First `key = "value"` in a mods.toml (good enough for display fields).
+// Forge puts display metadata in the first [[mods]] table.
 fn toml_field(text: &str, key: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        if k.trim() != key {
-            return None;
+    let mut lines = text.lines();
+    let mut root = None;
+    let mut in_root = true;
+    let mut in_mods = false;
+    while let Some(line) = lines.next() {
+        let line = line.trim_start();
+        if line.starts_with('[') {
+            if in_mods { return None; }
+            in_root = false;
+            in_mods = line.split('#').next()?.trim_end() == "[[mods]]";
+            continue;
         }
-        let v = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
-        (!v.is_empty() && !v.starts_with("${")).then(|| v.to_string())
-    })
+        if line.starts_with('#') { continue; }
+        let Some((field, raw)) = line.split_once('=') else { continue };
+        let raw = raw.trim_start();
+        let value = if let Some(delim) = ["'''", "\"\"\""].into_iter().find(|d| raw.starts_with(d)) {
+            let mut line = &raw[delim.len()..];
+            let mut value = String::new();
+            loop {
+                if let Some(end) = toml_string_end(line, delim) {
+                    value.push_str(&line[..end]);
+                    break value;
+                }
+                value.push_str(line);
+                value.push('\n');
+                line = lines.next()?;
+            }
+        } else if raw.starts_with(['\'', '"']) {
+            let delim = &raw[..1];
+            let body = &raw[1..];
+            let Some(end) = toml_string_end(body, delim) else { continue };
+            body[..end].to_owned()
+        } else {
+            raw.split('#').next()?.to_owned()
+        };
+        let value = value.trim();
+        if field.trim() != key || value.is_empty() || value.starts_with("${") { continue; }
+        if in_mods { return Some(value.to_owned()); }
+        if in_root && root.is_none() { root = Some(value.to_owned()); }
+    }
+    if in_mods { None } else { root }
+}
+
+fn toml_string_end(body: &str, delimiter: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in body.char_indices() {
+        if !escaped && body[i..].starts_with(delimiter) { return Some(i); }
+        escaped = delimiter.starts_with('"') && c == '\\' && !escaped;
+    }
+    None
 }
 
 fn read_mod(path: &Path) -> Mod {
@@ -4814,7 +5030,7 @@ fn read_mod(path: &Path) -> Mod {
         m.loader = Some(if quilt { "quilt" } else { "fabric" });
         m.id = root["id"].as_str().map(String::from);
         m.version = root["version"].as_str().map(String::from);
-        if let Some(n) = meta["name"].as_str() {
+        if let Some(n) = meta["name"].as_str().filter(|n| !n.trim().is_empty()) {
             m.name = n.into();
         }
         m.description = meta["description"].as_str().map(String::from);
@@ -4885,6 +5101,7 @@ fn list_mods(installation: Option<String>) -> CmdResult<Vec<Mod>> {
 /// Enables/disables a mod the way launchers do: foo.jar <-> foo.jar.disabled.
 #[tauri::command(async)]
 fn toggle_mod(path: String) -> CmdResult<String> {
+    let _standards = try_standards_write()?;
     let _guard = MOD_WRITES.try_lock().map_err(|_| "Another mod operation is in progress")?;
     let mc = mc_dir();
     toggle_entry(&mc, entry_inside(&mc, &path)?)
@@ -4959,7 +5176,7 @@ fn mod_links(mc: &Path, real: &Path) -> Vec<PathBuf> {
     }
     let dirs: std::collections::BTreeSet<_> = games.into_iter().map(|g| canon(&g.join("mods"))).collect();
     dirs.into_iter().flat_map(|mods| visible_children(&mods).into_iter().map(|(_, p)| p))
-        .filter(|p| p.is_symlink() && fs::canonicalize(p).is_ok_and(|p| p == real))
+        .filter(|p| is_link(p) && fs::canonicalize(p).is_ok_and(|p| p == real))
         .collect()
 }
 
@@ -4970,7 +5187,7 @@ fn copy_in(dir: &Path, files: &[String], ext: &str) -> CmdResult<usize> {
     for f in files {
         let src = PathBuf::from(f);
         let name = src.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if !name.ends_with(ext) {
+        if !name.to_ascii_lowercase().ends_with(ext) {
             continue;
         }
         fs::copy(&src, free_path(dir, &name)).map_err(err)?;
@@ -4981,6 +5198,7 @@ fn copy_in(dir: &Path, files: &[String], ext: &str) -> CmdResult<usize> {
 
 #[tauri::command(async)]
 fn add_mods(installation: Option<String>, files: Vec<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     let _guard = MOD_WRITES.try_lock().map_err(|_| "Another mod operation is in progress")?;
     copy_in(&mods_dir(installation.as_deref())?, &files, ".jar")
 }
@@ -5017,20 +5235,29 @@ async fn send_json(rb: reqwest::RequestBuilder) -> CmdResult<Value> {
 
 /// What a pasted link points at: ("project", slug), ("collection", id) or
 /// ("curseforge", slug). A bare word counts as a Modrinth slug.
+fn modrinth_id(id: &str) -> CmdResult<&str> {
+    if matches!(id, "" | "." | "..") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)) {
+        return Err("Invalid project or version ID".into());
+    }
+    Ok(id)
+}
+
 fn parse_link(link: &str) -> CmdResult<(&'static str, String)> {
     let s = link.trim().split(['?', '#']).next().unwrap_or("");
     let s = s.trim_start_matches("https://").trim_start_matches("http://");
-    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
-    let host = parts.first().map(|h| h.trim_start_matches("www.")).unwrap_or("");
-    match parts.as_slice() {
-        [_, "collection", id, ..] if host == "modrinth.com" => Ok(("collection", id.to_string())),
-        [_, _kind, slug, ..] if host == "modrinth.com" => Ok(("project", slug.to_string())),
-        [_, "minecraft", _kind, slug, ..] if host.ends_with("curseforge.com") => {
-            Ok(("curseforge", slug.to_string()))
-        }
-        [slug] if !slug.contains('.') => Ok(("project", slug.to_string())),
-        _ => Err("Paste a Modrinth or CurseForge link".into()),
-    }
+    let parts: Vec<&str> = s.trim_end_matches('/').split('/').collect();
+    let host = parts[0].to_ascii_lowercase();
+    let curseforge = (host == "curseforge.com" || host.ends_with(".curseforge.com"))
+        && host.split('.').all(|label| !label.is_empty()
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    let (kind, id) = match parts.as_slice() {
+        [_, "collection", id, ..] if matches!(host.as_str(), "modrinth.com" | "www.modrinth.com") => ("collection", *id),
+        [_, kind, slug, ..] if !kind.is_empty() && matches!(host.as_str(), "modrinth.com" | "www.modrinth.com") => ("project", *slug),
+        [_, "minecraft", kind, slug, ..] if !kind.is_empty() && curseforge => ("curseforge", *slug),
+        [slug] if !link.trim().contains('/') => ("project", *slug),
+        _ => return Err("Paste a Modrinth or CurseForge link".into()),
+    };
+    Ok((kind, modrinth_id(id)?.to_owned()))
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -5140,6 +5367,7 @@ async fn download(url: &str, sha512: Option<&str>, dest: &Path) -> CmdResult<()>
 /// Newest version for the game version (and loader, for mods and modpacks) —
 /// releases before betas. Nothing for that version means nothing is installed.
 async fn pick_version(project: &str, kind: &str, game: &str, loader: &str) -> CmdResult<Option<Value>> {
+    let project = modrinth_id(project)?;
     let url = format!("{MR}/v2/project/{project}/version");
     let mut q = vec![("game_versions", json!([game]).to_string())];
     if kind == "mod" || kind == "modpack" {
@@ -5315,11 +5543,12 @@ async fn plan_project_downloads(
     while let Some((req, dependency)) = queue.pop_front() {
         if !seen.insert(req.clone()) { continue; }
         let pinned = match &req.version {
-            Some(id) => Some(send_json(http().get(format!("{MR}/v2/version/{id}"))).await?),
+            Some(id) => Some(send_json(http().get(format!("{MR}/v2/version/{}", modrinth_id(id)?))).await?),
             None => None,
         };
         let project_id = req.project.as_deref().or_else(|| pinned.as_ref()?.get("project_id")?.as_str())
             .ok_or("A required mod is missing its Modrinth project or version ID")?;
+        let project_id = modrinth_id(project_id)?;
         let project = send_json(http().get(format!("{MR}/v2/project/{project_id}"))).await?;
         let title = project["title"].as_str().unwrap_or(project_id).to_string();
         let kind = project["project_type"].as_str().unwrap_or("");
@@ -5407,7 +5636,7 @@ fn pack_destination(dir: &Path, rel: &Path) -> CmdResult<PathBuf> {
     for component in rel.components() {
         at.push(component);
         match at.symlink_metadata() {
-            Ok(meta) if meta.is_symlink() => return Err(format!("{} is linked. Import into a private installation.", at.display())),
+            Ok(_) if is_link(&at) => return Err(format!("{} is linked. Import into a private installation.", at.display())),
             Ok(meta) if at != dir.join(rel) && !meta.is_dir() => return Err(format!("{} is not a folder", at.display())),
             Ok(_) => (),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -5438,7 +5667,7 @@ fn publish_pack(dir: &Path, inputs: &std::collections::BTreeMap<PathBuf, PathBuf
                 parent.push(part);
                 match fs::create_dir(&parent) {
                     Ok(()) => folders.push(parent.clone()),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() && !parent.is_symlink() => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() && !is_link(&parent) => (),
                     Err(e) => return Err(err(e)),
                 }
             }
@@ -5464,7 +5693,7 @@ async fn install_mrpack(
     report: &mut ImportReport,
     p: &Progress,
 ) -> CmdResult<()> {
-    if dir.is_symlink() {
+    if is_link(&dir) {
         return Err("This installation points to a shared folder. Import into a private installation.".into());
     }
     let v = pick_version(project, "modpack", game, loader).await?
@@ -5508,6 +5737,8 @@ type PackLayers = std::collections::BTreeMap<u8, std::collections::BTreeMap<Path
 fn read_pack_layers(archive: &Path, staging: &Path) -> CmdResult<(Value, PackLayers)> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(fs::File::open(archive).map_err(err)?).map_err(err)?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES { return Err("Too many entries in modpack".into()); }
+    let mut remaining = MAX_OVERRIDE_BYTES;
     let mut layers = PackLayers::new();
     let mut index = None;
     for i in 0..zip.len() {
@@ -5533,8 +5764,8 @@ fn read_pack_layers(archive: &Path, staging: &Path) -> CmdResult<(Value, PackLay
         if layers.entry(layer).or_default().insert(rel, staged.clone()).is_some() {
             return Err("Duplicate override in one modpack layer".into());
         }
-        let mut out = fs::File::create(staged).map_err(err)?;
-        std::io::copy(&mut entry, &mut out).map_err(err)?;
+        let size = entry.size();
+        copy_archive_entry(entry, &staged, size, MAX_OVERRIDE_ENTRY, &mut remaining)?;
     }
     Ok((index.ok_or("Not a Modrinth pack")?, layers))
 }
@@ -5546,6 +5777,7 @@ static MOD_WRITES: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex
 #[tauri::command]
 async fn import_links(app: tauri::AppHandle, links: Vec<String>, installation: String, only: Option<String>) -> CmdResult<ImportReport> {
     let _guard = MOD_WRITES.lock().await;
+    let _standards = STANDARDS_WRITE.lock().await;
     import_in(&links, &installation, only.as_deref(), &Progress::new(Some(app))).await
 }
 
@@ -5606,7 +5838,25 @@ async fn import_in(links: &[String], installation: &str, only: Option<&str>, p: 
             let parent = fs::canonicalize(dest.parent().unwrap()).map_err(err)?;
             let dest = parent.join(dest.file_name().unwrap());
             if !parent.starts_with(canon(&mc_dir())) { return Err("The download folder is outside Minecraft".to_string()); }
-            fs::hard_link(staged, &dest).map_err(err)?;
+            match fs::hard_link(&staged, &dest) {
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                    let local = stage_entry(&dest, |path| fs::copy(&staged, path).map(|_| ()))?;
+                    // Publish on the destination volume without replacing a file that appeared.
+                    let result = match fs::hard_link(&local, &dest) {
+                        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                            match dest.symlink_metadata() {
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(&local, &dest),
+                                Err(e) => Err(e),
+                                Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "download destination exists")),
+                            }
+                        }
+                        result => result,
+                    };
+                    let _ = fs::remove_file(local);
+                    result.map_err(err)?;
+                }
+                result => result.map_err(err)?,
+            }
             Ok(dest)
         })();
         match result {
@@ -5626,6 +5876,7 @@ async fn import_in(links: &[String], installation: &str, only: Option<&str>, p: 
 #[tauri::command]
 async fn update_mods(app: tauri::AppHandle, installation: String) -> CmdResult<ImportReport> {
     let _guard = MOD_WRITES.lock().await;
+    let _standards = STANDARDS_WRITE.lock().await;
     update_in(&installation, &Progress::new(Some(app))).await
 }
 
@@ -5693,7 +5944,7 @@ async fn update_in(installation: &str, p: &Progress) -> CmdResult<ImportReport> 
         let Some(version) = latest.get(hash) else { continue };
         let Some((url, name, new_hash)) = primary_file(version) else { continue };
         if new_hash.as_deref() == Some(hash.as_str()) { continue; }
-        if old.is_symlink() || !mod_links(&mc_dir(), &canon(old)).is_empty() {
+        if is_link(old) || !mod_links(&mc_dir(), &canon(old)).is_empty() {
             return Err(format!("{} is linked. Make it private before updating.", file_name(old)));
         }
         let staged = staging.0.join(format!("download-{}", jobs.len()));
@@ -5774,7 +6025,12 @@ async fn loader_games(loader: &str) -> CmdResult<Option<std::collections::HashSe
             .filter_map(|v| v["version"].as_str().map(String::from))
             .collect(),
         "forge" => {
-            let xml = http().get(format!("{FORGE_MAVEN}/maven-metadata.xml")).send().await.map_err(err)?.text().await.map_err(err)?;
+            let resp = http().get(format!("{FORGE_MAVEN}/maven-metadata.xml"))
+                .timeout(std::time::Duration::from_secs(60)).send().await.map_err(err)?;
+            if !resp.status().is_success() {
+                return Err(format!("Forge Maven returned {}", resp.status()));
+            }
+            let xml = resp.text().await.map_err(err)?;
             // "<version>1.20.1-47.2.0</version>"
             xml.split("<version>").skip(1).filter_map(|v| v.split('-').next().map(String::from)).collect()
         }
@@ -5917,6 +6173,7 @@ async fn upgrade_installation(
 ) -> CmdResult<ImportReport> {
     let _mods = MOD_WRITES.lock().await;
     let _profiles = PROFILE_WRITES.lock().await;
+    let _standards = STANDARDS_WRITE.lock().await;
     upgrade_in(&installation, &game, &remove, &keep, &revision, &Progress::new(Some(app))).await
 }
 
@@ -5931,7 +6188,7 @@ async fn upgrade_in(installation: &str, game: &str, remove: &[String], keep: &[S
     let mods_identity = canon(&mods);
     let shared_mods = installation_names().iter().filter(|name| name.as_str() != installation)
         .any(|name| canon(&installations_dir().join(name).join("mods")) == mods_identity);
-    if matches != 1 || shared_mods || mods.is_symlink() {
+    if matches != 1 || shared_mods || is_link(&mods) {
         return Err("This installation shares a game or mods folder. Make it private before upgrading.".into());
     }
     let current = jar_hashes(&mods, false);
@@ -5963,7 +6220,7 @@ async fn upgrade_in(installation: &str, game: &str, remove: &[String], keep: &[S
             return Err(format!("{file} no longer has a compatible build. Scan again before upgrading."));
         };
         if new_hash.as_deref() == Some(hash.as_str()) { continue; }
-        if old.is_symlink() || !mod_links(&mc_dir(), &canon(old)).is_empty() {
+        if is_link(old) || !mod_links(&mc_dir(), &canon(old)).is_empty() {
             return Err(format!("{file} is linked. Make it private before upgrading."));
         }
         let staged = staging.0.join(format!("download-{}", jobs.len()));
@@ -6011,6 +6268,15 @@ fn swap_mods(mods: &Path, replaced: &Path, swaps: &[(PathBuf, PathBuf, String)])
     swap_mods_and_remove(mods, replaced, swaps, &[])
 }
 
+fn same_mod_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(any(windows, target_os = "macos"))
+        && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        && a.parent().is_some_and(|parent| {
+            // On case-sensitive volumes both spellings can exist as separate entries.
+            fs::read_dir(parent).is_ok_and(|entries| !entries.flatten().any(|entry| Some(entry.file_name().as_os_str()) == b.file_name()))
+        }))
+}
+
 fn swap_mods_and_remove(
     mods: &Path, replaced: &Path, swaps: &[(PathBuf, PathBuf, String)], removed: &[PathBuf],
 ) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
@@ -6021,7 +6287,10 @@ fn swap_mods_and_remove(
         if !names.insert(new.to_lowercase()) { return Err(format!("Two updates use the same filename: {new}")); }
     }
     if let Some((.., n)) =
-        swaps.iter().find(|(.., n)| mods.join(n).symlink_metadata().is_ok() && !olds.contains(&&mods.join(n)))
+        swaps.iter().find(|(.., n)| {
+            let dest = mods.join(n);
+            dest.symlink_metadata().is_ok() && !olds.iter().any(|old| same_mod_path(old, &dest))
+        })
     {
         return Err(format!("another mod is already named {n}"));
     }
@@ -6283,7 +6552,7 @@ fn list_shaders(installation: Option<String>) -> CmdResult<ShaderList> {
     let game = scope_dir(installation.as_deref())?;
     let dir = game.join("shaderpacks");
     Ok(ShaderList {
-        linked: dir.is_symlink(),
+        linked: is_link(&dir),
         active: active_shader(&game),
         configs: [IRIS_CONFIG, OPTIFINE_CONFIG]
             .iter()
@@ -6298,11 +6567,13 @@ fn list_shaders(installation: Option<String>) -> CmdResult<ShaderList> {
 
 #[tauri::command(async)]
 fn set_shader(installation: Option<String>, file: Option<String>) -> CmdResult<()> {
+    let _standards = try_standards_write()?;
     set_shader_in(&scope_dir(installation.as_deref())?, file.as_deref())
 }
 
 #[tauri::command(async)]
 fn add_shaders(installation: Option<String>, files: Vec<String>) -> CmdResult<usize> {
+    let _standards = try_standards_write()?;
     copy_in(&scope_dir(installation.as_deref())?.join("shaderpacks"), &files, ".zip")
 }
 
@@ -6376,14 +6647,19 @@ async fn shader_gallery() -> CmdResult<std::collections::HashMap<String, ShaderI
             .filter(|p| seen.insert(p.file.clone()))
             .collect();
         let hashes = par_map(&packs, |p| {
-            if p.is_dir { None } else { fs::read(&p.path).ok().map(|b| sha512_hex(&b)) }
-        });
+            use sha2::Digest;
+            if p.is_dir { return None; }
+            let mut file = fs::File::open(&p.path).ok()?;
+            let mut hash = sha2::Sha512::new();
+            std::io::copy(&mut file, &mut hash).ok()?;
+            Some((p.file.clone(), format!("{:x}", hash.finalize())))
+        }).into_iter().flatten().collect::<HashMap<_, _>>();
         (packs, hashes)
     })
     .await
     .map_err(err)?;
 
-    let known: Vec<&String> = hashes.iter().flatten().collect();
+    let known: Vec<&String> = hashes.values().collect();
     let found = if known.is_empty() {
         Value::Null
     } else {
@@ -6391,8 +6667,8 @@ async fn shader_gallery() -> CmdResult<std::collections::HashMap<String, ShaderI
     };
 
     let mut project_of: HashMap<String, String> = HashMap::new(); // file → project
-    for (p, hash) in packs.iter().zip(&hashes) {
-        if let Some(id) = hash.as_ref().and_then(|h| found[h]["project_id"].as_str()) {
+    for p in &packs {
+        if let Some(id) = hashes.get(&p.file).and_then(|h| found[h]["project_id"].as_str()) {
             project_of.insert(p.file.clone(), id.into());
             continue;
         }
@@ -6694,11 +6970,15 @@ fn move_profile_in(mc: &Path, id: &str) -> CmdResult<String> {
     if dir.starts_with(canon(&insts)) {
         return Err("already in installations/".into());
     }
-    if file["profiles"].as_object().into_iter().flatten().any(|(key, profile)| key != id && profile_dir(mc, profile).starts_with(&dir)) {
+    if file["profiles"].as_object().into_iter().flatten().any(|(key, profile)| key != id && {
+        let other = profile_dir(mc, profile);
+        other.starts_with(&dir) || (other != canon(mc) && dir.starts_with(other))
+    }) {
         return Err("Another launcher profile uses this folder. Change that profile's folder before moving it.".into());
     }
     let name = p["name"].as_str().unwrap_or("").replace(['/', '\\'], "-");
     let name = name.trim().trim_start_matches('.');
+    let name = if cfg!(windows) { name.trim_end_matches(['.', ' ']) } else { name };
     let name = if new_inst_name(name).is_ok() { name } else { new_inst_name(id)? };
     let dest = (0..)
         .map(|n| insts.join(if n == 0 { name.to_string() } else { format!("{name} {n}") }))
@@ -6800,7 +7080,7 @@ fn restore_profile_in(mc: &Path, id: &str) -> CmdResult<()> {
         for v in &record.versions {
             if !valid_name(v) { return Err("Invalid archived version".into()); }
             let dest = mc.join("versions").join(v);
-            if !dest.exists() {
+            if dest.symlink_metadata().is_err() {
                 fs::create_dir_all(mc.join("versions")).map_err(err)?;
                 let src = arch.join("versions").join(v);
                 fs::rename(&src, &dest).map_err(err)?;
@@ -7006,9 +7286,9 @@ fn launcher_running() -> bool {
                 out.contains("\"minecraftlauncher.exe\"") || out.contains("\"minecraft.exe\"")
             })
         } else {
-            let pattern = if cfg!(target_os = "macos") { "Minecraft.app/Contents/MacOS" } else { "minecraft-launcher" };
+            let pattern = if cfg!(target_os = "macos") { "Minecraft|Minecraft Launcher" } else { "minecraft-launc|minecraft-launcher" };
             command("pgrep")
-                .args(["-f", pattern])
+                .args(["-x", pattern])
                 .stdout(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
@@ -7040,6 +7320,7 @@ fn relink_profile(id: String, dir: String) -> CmdResult<()> {
 #[tauri::command(async)]
 fn move_profile(id: String) -> CmdResult<String> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     move_profile_in(&mc_dir(), &id)
 }
@@ -7047,6 +7328,7 @@ fn move_profile(id: String) -> CmdResult<String> {
 #[tauri::command(async)]
 fn archive_profile(id: String) -> CmdResult<()> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     archive_profile_in(&mc_dir(), &id)
 }
@@ -7054,6 +7336,7 @@ fn archive_profile(id: String) -> CmdResult<()> {
 #[tauri::command(async)]
 fn restore_profile(id: String) -> CmdResult<()> {
     let _guard = try_profile_write()?;
+    let _standards = try_standards_write()?;
     launcher_closed()?;
     restore_profile_in(&mc_dir(), &id)
 }
@@ -8018,7 +8301,7 @@ mod tests {
         fs::write(world.join("level.dat"), b"lvl").unwrap();
         fs::write(world.join("region/r.0.0.mca"), "x".repeat(5000)).unwrap();
         zip_dir(&world, &root.join("w.zip")).unwrap();
-        zip::ZipArchive::new(fs::File::open(root.join("w.zip")).unwrap()).unwrap().extract(root.join("out")).unwrap();
+        extract_world(&root.join("w.zip"), &root.join("out")).unwrap();
         assert_eq!(find_world(&root.join("out")), Some(root.join("out/My World")));
         assert_eq!(fs::read(root.join("out/My World/region/r.0.0.mca")).unwrap().len(), 5000);
         fs::remove_dir_all(&root).unwrap();
@@ -8062,6 +8345,12 @@ mod tests {
         assert_eq!(p("https://www.curseforge.com/minecraft/mc-mods/jei").unwrap(), "curseforge:jei");
         assert_eq!(p("sodium").unwrap(), "project:sodium");
         assert!(p("https://example.com/mod/x").is_err());
+        assert_eq!(p("https://legacy.curseforge.com/minecraft/mc-mods/mod.name").unwrap(), "curseforge:mod.name");
+        for link in ["..", ".", "https://modrinth.com/mod/", "https://modrinth.com/mod//sodium",
+            "https://modrinth.com/mod/..", "https://modrinth.com/mod/%2f", "https://fakecurseforge.com/minecraft/mods/jei",
+            "https://modrinth.com/collection/some:id", r"https://evil.com\legacy.curseforge.com/minecraft/mods/jei"] {
+            assert!(p(link).is_err(), "{link}");
+        }
         assert!(safe_join(Path::new("/i"), "../x").is_err());
         assert!(safe_join(Path::new("/i"), "/etc/x").is_err());
         assert!(safe_join(Path::new("/i"), "mods/a.jar").is_ok());
@@ -8223,6 +8512,17 @@ mod tests {
         rename_standard("PvP".into(), "pvp".into()).unwrap();
         assert_eq!(fs::read_to_string(moved.join("options.txt")).unwrap(), "fov:1");
         assert!(visible_children(&root.join("standards")).iter().any(|(n, _)| n == "pvp"));
+        let metadata = root.join("standards/pvp").join(LINKS_FILE);
+        let previous_links = fs::read(&metadata).unwrap();
+        let previous_profiles = fs::read(root.join("launcher_profiles.json")).unwrap();
+        let backups = root.join(".mim/profile-backups");
+        fs::rename(&backups, root.join("saved-backups")).unwrap();
+        fs::write(&backups, b"block launcher backup").unwrap();
+        assert!(rename_installation("New".into(), "RolledBack".into()).is_err());
+        assert!(moved.is_dir());
+        assert!(!root.join("installations/RolledBack").exists());
+        assert_eq!(fs::read(metadata).unwrap(), previous_links);
+        assert_eq!(fs::read(root.join("launcher_profiles.json")).unwrap(), previous_profiles);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -8307,6 +8607,140 @@ mod tests {
         assert_eq!(toml_field(t, "modId").as_deref(), Some("create"));
         assert_eq!(toml_field(t, "version"), None);
         assert_eq!(toml_field(t, "displayName").as_deref(), Some("Create"));
+    }
+
+    #[test]
+    fn parses_ipv6_server_addresses() {
+        assert_eq!(ping_address("[::1]:25566").unwrap(), ("::1", 25566));
+        assert_eq!(ping_address("[::1]").unwrap(), ("::1", 25565));
+        assert_eq!(ping_address("::1").unwrap(), ("::1", 25565));
+        assert_eq!(ping_address("localhost:25566").unwrap(), ("localhost", 25566));
+        for address in ["[::1", "[::1]:", "[::1]:65536", "host:port", ""] {
+            assert!(ping_address(address).is_err(), "{address}");
+        }
+    }
+
+    #[test]
+    fn validates_fabric_profile_id_and_encodes_loader_segments() {
+        assert_eq!(fabric_profile_id(&json!({"id": "fabric-loader-0.18.1-1.21.10"})).unwrap(), "fabric-loader-0.18.1-1.21.10");
+        for id in ["", ".", "..", "../escape", "x/y", "x\\y"] {
+            assert!(fabric_profile_id(&json!({"id": id})).is_err(), "{id}");
+        }
+        assert!(fabric_profile_id(&json!({"id": 123})).is_err());
+        assert!(url_segment("..").is_err());
+        assert_eq!(url_segment("1.2/x?y#z%").unwrap().to_string(), "1.2%2Fx%3Fy%23z%25");
+    }
+
+    #[test]
+    fn mod_toml_keeps_quoted_hashes_and_stays_in_the_first_mod() {
+        let metadata = [
+            "displayName = 'Root name'",
+            "[[mods]] # main mod",
+            "displayName = \"Cool # Mod\" # comment",
+            "modId = sample # comment",
+            "description = '''",
+            "[[other_table]]",
+            "version = 'fake'",
+            "A description # with hashes",
+            "''' # trailing description comment",
+            "authors = \"\"\"Two",
+            "authors\"\"\" # trailing authors comment",
+            "[[mods]]",
+            "version = 'unrelated'",
+        ].join("\n");
+        assert_eq!(toml_field(&metadata, "modId").as_deref(), Some("sample"));
+        assert_eq!(toml_field(&metadata, "displayName").as_deref(), Some("Cool # Mod"));
+        assert_eq!(toml_field(&metadata, "description").as_deref(), Some("[[other_table]]\nversion = 'fake'\nA description # with hashes"));
+        assert_eq!(toml_field(&metadata, "authors").as_deref(), Some("Two\nauthors"));
+        assert_eq!(toml_field(&metadata, "version"), None);
+    }
+
+    #[test]
+    fn log_tail_skips_partial_utf8_for_plain_and_gzip_logs() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("mim-log-tail-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+        let rest = "x".repeat((2 << 20) - 1);
+        let contents = format!("é{rest}");
+        let plain = root.join("latest.log");
+        let gzip = root.join("older.log.gz");
+        fs::write(&plain, &contents).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(fs::File::create(&gzip).unwrap(), flate2::Compression::fast());
+        encoder.write_all(contents.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+        for log in [plain, gzip] {
+            assert_eq!(read_log(log.to_string_lossy().into()).unwrap(), rest);
+        }
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_entry_limits_check_actual_bytes_and_remaining_budget() {
+        let root = std::env::temp_dir().join(format!("mim-cap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let mut remaining = 5;
+        assert!(copy_archive_entry(&b"abc"[..], &root.join("first"), 3, 3, &mut remaining).is_ok());
+        assert_eq!(remaining, 2);
+        assert!(copy_archive_entry(&b"abc"[..], &root.join("second"), 3, 5, &mut remaining).is_err());
+        assert!(copy_archive_entry(&b"abc"[..], &root.join("third"), 1, 5, &mut remaining).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mod_swap_accepts_a_case_only_filename_change() {
+        let root = std::env::temp_dir().join(format!("mim-case-{}", uuid::Uuid::new_v4()));
+        let mods = root.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let old = mods.join("Mod.jar");
+        let staged = root.join("download");
+        fs::write(&old, b"previous").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        swap_mods_and_remove(&mods, &root.join("replaced"), &[(old, staged, "mod.jar".into())], &[]).unwrap();
+        assert_eq!(fs::read(mods.join("mod.jar")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("replaced/Mod.jar")).unwrap(), b"previous");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_and_removes_a_junction_without_removing_its_target() {
+        let root = std::env::temp_dir().join(format!("mim-junction-{}", uuid::Uuid::new_v4()));
+        let target = root.join("target");
+        let link = root.join("link");
+        fs::create_dir_all(&target).unwrap();
+        junction::create(&target, &link).unwrap();
+        assert!(is_link(&link));
+        remove_entry(&link).unwrap();
+        assert!(target.is_dir());
+        junction::create(&target, &link).unwrap();
+        fs::remove_dir(&target).unwrap();
+        assert!(is_link(&link));
+        remove_entry(&link).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_options_back_up_the_target_and_reject_invalid_entries() {
+        let root = std::env::temp_dir().join(format!("mim-options-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("original.txt");
+        let link = root.join("options.txt");
+        fs::write(&target, "fov:80\n").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(write_options_at(&link, &[("fov".into(), "90\rattack:1".into())]).is_err());
+        write_options_at(&link, &[("fov".into(), "90".into())]).unwrap();
+        assert!(is_link(&link));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "fov:90\n");
+        assert_eq!(fs::read_to_string(target.with_extension("txt.bak")).unwrap(), "fov:80\n");
+        assert!(!root.join("options.txt.bak").exists());
+        fs::remove_file(&target).unwrap();
+        assert!(read_option_entries(&link).is_err());
+        assert!(write_options_at(&link, &[]).is_err());
+        assert!(is_link(&link));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -8826,7 +9260,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("thumb", |_ctx, req, responder| {
             let path = req.uri().path().to_string();
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let res = tauri::http::Response::builder()
                     .header("Access-Control-Allow-Origin", "*") // lets the viewer read pixels for its palette
                     .header("Cache-Control", "max-age=31536000");
