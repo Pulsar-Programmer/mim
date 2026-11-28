@@ -547,7 +547,9 @@ function ShareDialog({
     ? standards.find((s) => s.name.toLowerCase() === activeStd.toLowerCase())
     : undefined;
   const targetStd = chosen?.name ?? activeStd;
-  useEffect(() => setDrafts({}), [targetStd]);
+  useEffect(() => {
+    if (targetStd) setDrafts({});
+  }, [targetStd]);
   // files the standard already has: its copy wins
   const [had, setHad] = useState<string[]>([]);
   const relsKey = rels.join("\n");

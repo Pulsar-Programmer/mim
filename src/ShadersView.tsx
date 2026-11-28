@@ -266,10 +266,10 @@ export function ShadersView({
       </p>
 
       <div className="segmented kinds" role="tablist" aria-label="Shader pack sections">
-        <button role="tab" aria-selected={mode === "view"} className={mode === "view" ? "active" : ""} onClick={() => setMode("view")}>
+        <button role="tab" aria-selected={mode === "view"} disabled={busy} className={mode === "view" ? "active" : ""} onClick={() => setMode("view")}>
           View
         </button>
-        <button role="tab" aria-selected={mode === "edit"} className={mode === "edit" ? "active" : ""} onClick={() => setMode("edit")}>
+        <button role="tab" aria-selected={mode === "edit"} disabled={busy} className={mode === "edit" ? "active" : ""} onClick={() => setMode("edit")}>
           Edit active
         </button>
       </div>
@@ -277,7 +277,9 @@ export function ShadersView({
       <PlacePicker
         places={places}
         value={section.key}
-        onChange={mode === "view" ? setPickedFolder : setPickedConfig}
+        onChange={(k) => {
+          if (!busy) (mode === "view" ? setPickedFolder : setPickedConfig)(k);
+        }}
       />
 
       <div className="options-layout">

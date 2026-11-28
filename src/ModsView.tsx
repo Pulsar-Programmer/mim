@@ -82,7 +82,11 @@ export function ModsView({
   if (sort === "size") shown.sort((a, b) => b.size_bytes - a.size_bytes);
   const disabled = mods.filter((m) => !m.enabled).length;
 
+  const [toggling, setToggling] = useState<string | null>(null);
+
   async function toggle(m: Mod) {
+    if (busy || toggling) return;
+    setToggling(m.path);
     try {
       if (!(await okToChangeShared([m.path], `Turning ${m.name} ${m.enabled ? "off" : "on"}`, true))) return;
       await api.toggleMod(m.path);
@@ -90,10 +94,13 @@ export function ModsView({
       onChanged();
     } catch (e) {
       notify(String(e));
+    } finally {
+      setToggling(null);
     }
   }
 
   async function add() {
+    if (busy) return;
     const files = await openDialog({
       multiple: true,
       title: "Add mods",
@@ -164,7 +171,7 @@ export function ModsView({
               {busy === "update" ? "Updating…" : "Update All"}
             </button>
           )}
-          <button className="btn primary" onClick={add}>
+          <button className="btn primary" disabled={!!busy} onClick={add}>
             + Add Mods
           </button>
         </div>
@@ -175,7 +182,7 @@ export function ModsView({
             launcher and mod managers use — the game skips it.
           </p>
 
-      <PlacePicker places={scopes} value={section.key} onChange={setScope} />
+      <PlacePicker places={scopes} value={section.key} onChange={(k) => { if (!busy) setScope(k); }} />
       <div className="options-layout">
 
         <section className="options-editor">

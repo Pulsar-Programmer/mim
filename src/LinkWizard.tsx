@@ -145,7 +145,7 @@ export function LinkWizard({
     l.copies.length === picked.size &&
     (l.is_dir
       ? l.copies.every((c) => c.link === "Shared")
-      : new Set(l.copies.map((c) => c.link)).size === 1 && l.copies[0].link !== null);
+      : new Set(l.copies.map((c) => c.link)).size === 1 && l.copies[0].link !== null && l.copies[0].link !== "elsewhere");
 
   const comparisons = useMemo(() => {
     const out = new Map<string, Comparison>();

@@ -132,18 +132,22 @@ export function PacksView({
   };
 
   async function add() {
+    if (busy) return;
     const files = await openDialog({
       multiple: true,
       title: "Add resource packs",
       filters: [{ name: "Resource pack", extensions: ["zip"] }],
     });
     if (!files || files.length === 0) return;
+    setBusy(true);
     try {
       const n = await api.addPacks(scope, files as string[]);
       notify(`Added ${n} pack${n === 1 ? "" : "s"}`);
       refresh();
     } catch (e) {
       notify(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -270,7 +274,7 @@ export function PacksView({
                 Open Folder
               </button>
             )}
-            <button className="btn primary" onClick={add}>
+            <button className="btn primary" disabled={busy} onClick={add}>
               + Add Packs
             </button>
           </div>
@@ -289,10 +293,10 @@ export function PacksView({
       </p>
 
       <div className="segmented kinds" role="tablist" aria-label="Resource pack sections">
-        <button role="tab" aria-selected={mode === "view"} className={mode === "view" ? "active" : ""} onClick={() => setMode("view")}>
+        <button role="tab" aria-selected={mode === "view"} disabled={busy} className={mode === "view" ? "active" : ""} onClick={() => setMode("view")}>
           View
         </button>
-        <button role="tab" aria-selected={mode === "edit"} className={mode === "edit" ? "active" : ""} onClick={() => setMode("edit")}>
+        <button role="tab" aria-selected={mode === "edit"} disabled={busy} className={mode === "edit" ? "active" : ""} onClick={() => setMode("edit")}>
           Edit active
         </button>
       </div>
@@ -300,7 +304,9 @@ export function PacksView({
       <PlacePicker
         places={places}
         value={section.key}
-        onChange={mode === "view" ? setPickedFolder : setPickedOptions}
+        onChange={(k) => {
+          if (!busy) (mode === "view" ? setPickedFolder : setPickedOptions)(k);
+        }}
       />
 
       <div className="options-layout">

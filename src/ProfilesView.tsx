@@ -103,25 +103,41 @@ export function ProfilesView({
   }
 
   async function relink(p: Profile) {
-    const dir = await openDialog({ directory: true, title: `Game folder for ${p.name}` });
-    if (typeof dir !== "string") return;
-    run(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const dir = await openDialog({ directory: true, title: `Game folder for ${p.name}` });
+      if (typeof dir !== "string") return;
       await api.relinkProfile(p.id, dir);
-      return `${p.name} now uses ${dir.split(/[\\/]/).pop()}`;
-    });
+      notify(`${p.name} now uses ${dir.split(/[\\/]/).pop()}`);
+      reload();
+      onChanged();
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function pickImage(p: Profile) {
-    const path = await openDialog({
-      title: `Image for ${p.name}`,
-      multiple: false,
-      filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }],
-    });
-    if (typeof path !== "string") return;
-    run(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const path = await openDialog({
+        title: `Image for ${p.name}`,
+        multiple: false,
+        filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (typeof path !== "string") return;
       await api.setProfileIcon(p.id, path);
-      return `Updated the image for ${p.name}`;
-    });
+      notify(`Updated the image for ${p.name}`);
+      reload();
+      onChanged();
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   const profiles = data?.profiles ?? [];

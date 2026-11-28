@@ -326,7 +326,14 @@ fn write_profiles(v: &Value) -> CmdResult<()> {
 static PROFILE_WRITES: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
 fn try_profile_write() -> CmdResult<impl std::ops::Deref<Target = ()>> {
-    PROFILE_WRITES.try_lock().map_err(|_| "Another launcher profile update is in progress".into())
+    #[cfg(test)]
+    {
+        Ok(PROFILE_WRITES.blocking_lock())
+    }
+    #[cfg(not(test))]
+    {
+        PROFILE_WRITES.try_lock().map_err(|_| "Another launcher profile update is in progress".into())
+    }
 }
 
 fn now_iso() -> String {
@@ -986,7 +993,7 @@ async fn install_loader(loader: &str, game: &str, loader_version: Option<String>
         let id = fabric_profile_id(&profile)?;
         let mc = mc_dir();
         let versions = mc.join("versions");
-        if is_link(&versions) && !canon(&versions).starts_with(canon(&mc)) {
+        if is_link(&versions) && fs::canonicalize(&versions).map_or(true, |p| !p.starts_with(canon(&mc))) {
             return Err("Fabric versions folder points outside Minecraft".into());
         }
         let vdir = versions.join(id);
@@ -1156,7 +1163,14 @@ fn images_in(dir: &Path) -> Vec<String> {
 static STANDARDS_WRITE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
 fn try_standards_write() -> CmdResult<impl std::ops::Deref<Target = ()>> {
-    STANDARDS_WRITE.try_lock().map_err(|_| "Another Standard update is in progress".into())
+    #[cfg(test)]
+    {
+        Ok(STANDARDS_WRITE.blocking_lock())
+    }
+    #[cfg(not(test))]
+    {
+        STANDARDS_WRITE.try_lock().map_err(|_| "Another Standard update is in progress".into())
+    }
 }
 
 const LINKS_FILE: &str = ".mim.json";
@@ -1746,7 +1760,15 @@ fn unlink_standard(
             for r in rels {
                 let (src, dest) = entry_of(&name, r)?;
                 let item = inst.join(&dest);
-                if link_state(&inst, &src, &dest).0.state == "linked" {
+                let (state, _) = link_state(&inst, &src, &dest);
+                if state.state == "partial" {
+                    for p in state.parts {
+                        let child = item.join(p);
+                        if !links.contains(&child) {
+                            links.push(child);
+                        }
+                    }
+                } else if state.state == "linked" {
                     while let Some(ancestor) = linked_ancestor(&inst, &item) {
                         expand_link(&ancestor).map_err(err)?;
                     }
@@ -1966,8 +1988,8 @@ fn add_linked(inst: &Path, std: &Path, names: &[String], replace: bool, merge: b
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
-    merge_and_link(inst, &dir_pairs, tag)?;
     share_apply(inst, pairs)?;
+    merge_and_link(inst, &dir_pairs, tag)?;
     Ok(blocked)
 }
 
@@ -2100,7 +2122,12 @@ fn remove_from_standard(name: String, rel_paths: Vec<String>, keep: bool) -> Cmd
     }
     let names = installation_names();
     let dirs: Vec<PathBuf> = names.iter().map(|n| installations_dir().join(n)).collect();
-    free_entries(&dirs, &pairs, keep)?;
+    let archives: Vec<PathBuf> = visible_children(&mc_dir().join(".mim/archive"))
+        .into_iter()
+        .map(|(_, arch)| arch.join("game"))
+        .collect();
+    let all_dirs: Vec<PathBuf> = dirs.iter().cloned().chain(archives).collect();
+    free_entries(&all_dirs, &pairs, keep)?;
     if shared {
         let listed: Vec<String> = shared_entries().into_iter().map(|e| e.name).collect();
         let items = shared_without(&read_shared_in(&standards_dir()), &gone, &listed);
@@ -2269,11 +2296,11 @@ fn rename_standard(name: String, new_name: String) -> CmdResult<()> {
     fs::rename(&old, &dest).map_err(err)?;
     for (n, (link, rel)) in links.iter().enumerate() {
         if let Err(e) = remove_link(link).and_then(|_| symlink(dest.join(rel), link)) {
+            let _ = fs::rename(&dest, &old);
             for (l, r) in &links[..=n] {
                 let _ = remove_link(l);
                 let _ = symlink(old.join(r), l);
             }
-            let _ = fs::rename(&dest, &old);
             return Err(err(e));
         }
     }
@@ -9447,6 +9474,44 @@ mod tests {
         )
         .unwrap();
         assert!(move_profile_in(&mc, "p1").is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unlink_standard_detaches_partial_folder_links() {
+        let root = temp_root("unlink-partial");
+        let inst = root.join("installations/Alpha");
+        fs::create_dir_all(root.join("saves/World1")).unwrap();
+        fs::write(root.join("saves/World1/level.dat"), "lvl").unwrap();
+        fs::create_dir_all(inst.join("saves")).unwrap();
+        symlink(root.join("saves/World1"), inst.join("saves/World1")).unwrap();
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+
+        unlink_standard(SHARED.into(), "Alpha".into(), true, Some(vec!["Shared/saves".into()])).unwrap();
+        assert!(!is_link(&inst.join("saves/World1")));
+        assert_eq!(fs::read_to_string(inst.join("saves/World1/level.dat")).unwrap(), "lvl");
+
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remove_from_standard_preserves_archived_installation_copies() {
+        let root = temp_root("remove-archived");
+        let std = root.join("standards/Pack");
+        let arch = root.join(".mim/archive/p1/game");
+        fs::create_dir_all(&std).unwrap();
+        fs::create_dir_all(&arch).unwrap();
+        fs::write(std.join("options.txt"), "fov:0.5\n").unwrap();
+        symlink(std.join("options.txt"), arch.join("options.txt")).unwrap();
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+
+        remove_from_standard("Pack".into(), vec!["Pack/options.txt".into()], true).unwrap();
+        assert!(!std.join("options.txt").exists());
+        assert!(!is_link(&arch.join("options.txt")));
+        assert_eq!(fs::read_to_string(arch.join("options.txt")).unwrap(), "fov:0.5\n");
+
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
         fs::remove_dir_all(&root).unwrap();
     }
 }

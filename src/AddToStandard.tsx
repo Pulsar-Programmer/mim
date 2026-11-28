@@ -64,11 +64,16 @@ export function AddToStandard({
     const willMerge = merge || mergeDirs;
     if (merge) setMergeDirs(true);
     setBusy(true);
+    let mutated = false;
     try {
       // first, while both copies are still there. From an installation, replacing
       // keeps the standard's (now resolved) copy; from the Minecraft folder it would
       // copy the source over it, so resolved names are left out of the add.
-      if (replace) await api.writeMerged(...resolved);
+      if (replace && resolved.length) {
+        await api.writeMerged(...resolved);
+        setDrafts({});
+        mutated = true;
+      }
       const rest = from || !replace ? names : names.filter((n) => !drafts[n]);
       const inWay = rest.length ? await api.addToStandard(std.name, from || null, rest, replace, willMerge) : [];
       if (inWay.length && !replace) {
@@ -84,6 +89,10 @@ export function AddToStandard({
       }
     } catch (e) {
       notify(String(e));
+      if (mutated) {
+        onDone();
+        onClose();
+      }
     }
     setBusy(false);
   }

@@ -121,6 +121,8 @@ export function ServersView({
         setNeedsRefresh(!loaded);
         setBusy(false);
       });
+    } else {
+      setBusy(false);
     }
   }, [reload]);
 
@@ -352,7 +354,7 @@ export function ServersView({
   }
 
   function submitForm() {
-    if (!form || !list) return;
+    if (!form || !list || editingDisabled) return;
     const original = form.index == null ? undefined : servers[form.index];
     const entry: Server = {
       icon: null,
@@ -437,7 +439,9 @@ export function ServersView({
                 placeholder="play.example.net:25565"
                 value={form.ip}
                 onChange={(e) => setForm({ ...form, ip: e.target.value })}
-                onKeyDown={(e) => e.key === "Enter" && submitForm()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !editingDisabled) submitForm();
+                }}
               />
               <button className="btn primary" disabled={editingDisabled} onClick={submitForm}>
                 {form.index == null ? "Add" : "Save"}
@@ -531,6 +535,7 @@ export function ServersView({
                       onChange={(e) => {
                         const v = e.target.value;
                         if (v === "remove") {
+                          setForm(null);
                           save(
                             servers.filter((_, j) => j !== i),
                             brief(`Removed ${s.name} — it's still in the backup`),

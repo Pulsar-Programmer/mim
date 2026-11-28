@@ -209,12 +209,13 @@ function Editor({ k, value, onChange }: { k: string; value: string; onChange: (v
         <span />
       </button>
     );
+  const wasNum = useRef(/^-?\d+(\.\d+)?$/.test(value));
   // fov is stored from -1 to 1 around 70°
   if (k === "fov" && /^-?\d*\.?\d+$/.test(value))
     return <Slider value={value} min={-1} label={`${Math.round(70 + +value * 40)}°`} onChange={onChange} />;
   if (/^-?\d*\.\d+$/.test(value) && +value >= 0 && +value <= 1)
     return <Slider value={value} min={0} label={`${Math.round(+value * 100)}%`} onChange={onChange} />;
-  if (/^-?\d+(\.\d+)?$/.test(value))
+  if (/^-?\d+(\.\d+)?$/.test(value) || (wasNum.current && (value === "" || value === "-" || /^-?\d*\.?\d*$/.test(value))))
     return (
       <input
         className="num"
@@ -403,7 +404,15 @@ export function OptionsView({
           <b>Compare with</b> to see what differs and take its values</span>.
       </p>
 
-      <PlacePicker places={places} value={section.key} onChange={(key) => { if (!saving.current) setSelected(key); }} />
+      <PlacePicker
+        places={places}
+        value={section.key}
+        onChange={(key) => {
+          if (saving.current || key === section.key) return;
+          if ((edits.size > 0 || draft !== null) && !window.confirm("Discard unsaved options changes?")) return;
+          setSelected(key);
+        }}
+      />
       <div className="options-layout">
         <section className="options-editor">
           {sharers.length > 0 && (
