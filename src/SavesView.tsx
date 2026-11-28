@@ -163,7 +163,7 @@ function WorldDrawer({
   onClose: () => void;
   onDeleted: () => void;
 }) {
-  const { armed, confirm } = useConfirm(notify, onDeleted);
+  const { armed, confirm } = useConfirm(notify);
 
   const [busy, setBusy] = useState(false);
 
@@ -303,6 +303,7 @@ function WorldDrawer({
               try {
                 if (!(await okToChangeShared([w.path], `Deleting ${w.name}`))) return `Kept ${w.name}`;
                 await api.trashItem(w.path);
+                onDeleted();
                 return `Moved ${w.name} to Trash`;
               } finally {
                 setBusy(false);

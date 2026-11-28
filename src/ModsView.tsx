@@ -15,7 +15,7 @@ import {
 import { ProgressBar, useProgress } from "./Progress";
 import { brief } from "./settings";
 import { useCached, useConfirm } from "./hooks";
-import { instancePlaces, PlacePicker } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker } from "./Places";
 
 export function ModsView({
   notify,
@@ -40,7 +40,7 @@ export function ModsView({
   );
   const [scope, setScope] = useState<string>();
   // a picked installation that now uses a standard lands on that standard
-  const section = scopes.find((s) => s.key === scope || s.members?.some((m) => m.name === scope)) ?? scopes[0];
+  const section = pickPlace(scopes, scope);
   const current = section.kind === "root" ? null : section.key;
   // a standard's downloads match the newest version using it
   const importTo = section.key || "standards/Shared";

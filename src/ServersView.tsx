@@ -1,6 +1,6 @@
 import { MouseEvent as RMouseEvent, PointerEvent as RPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, Installation, Ping, Server, ServerList, Standard } from "./api";
-import { instancePlaces, PlacePicker } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker } from "./Places";
 import { brief } from "./settings";
 import { useCached, useConfirm } from "./hooks";
 
@@ -85,7 +85,7 @@ export function ServersView({
     const n = lists.find((l) => l.installation === i.name)?.servers.length ?? 0;
     return `${n} server${n === 1 ? "" : "s"}`;
   });
-  const section = places.find((p) => p.key === selected || p.members?.some((m) => m.name === selected)) ?? places[0];
+  const section = pickPlace(places, selected);
   const list = lists.find((l) => keyOf(l) === section.key);
   const editingDisabled = busy || needsRefresh || !!list?.error;
   const sharers = (section.members ?? []).map((m) => m.name);

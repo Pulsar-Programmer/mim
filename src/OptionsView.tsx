@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, Installation, OptionEntry, OptionsSource, Standard } from "./api";
 import { sameValue } from "./compare";
-import { instancePlaces, PlacePicker, stdScope } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker, stdScope } from "./Places";
 import { useCached } from "./hooks";
 import { ResolveDialog, ResolveDraft } from "./Resolve";
 
@@ -251,7 +251,7 @@ export function OptionsView({
     [installations, standards]
   );
   const [selected, setSelected] = useState<string>();
-  const section = places.find((p) => p.key === selected || p.members?.some((m) => m.name === selected)) ?? places[0];
+  const section = pickPlace(places, selected);
   const keyOf = (s: OptionsSource) => (s.kind === "base" ? "" : s.kind === "standard" ? stdScope(s.label) : s.label);
   const source = sources.find((s) => keyOf(s) === section.key);
   const sharers = section.members ?? [];

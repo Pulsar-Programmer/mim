@@ -14,7 +14,7 @@ import {
 } from "./api";
 import { brief } from "./settings";
 import { useCached, useConfirm } from "./hooks";
-import { instancePlaces, PlacePicker } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker } from "./Places";
 import { ProgressBar, useProgress } from "./Progress";
 
 // pack_format → the game versions that read it
@@ -63,7 +63,7 @@ export function PacksView({
   const [pickedOptions, setPickedOptions] = useState<string>();
   const picked = mode === "view" ? pickedFolder : pickedOptions;
   // a picked installation that now uses a standard lands on that standard
-  const section = places.find((p) => p.key === picked || p.members?.some((m) => m.name === picked)) ?? places[0];
+  const section = pickPlace(places, picked);
   const scope = section.kind === "root" ? null : section.key;
   // a standard's downloads match the newest version using it
   const importTo = section.key || "standards/Shared";

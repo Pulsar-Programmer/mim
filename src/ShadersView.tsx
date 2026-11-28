@@ -16,7 +16,7 @@ import {
 } from "./api";
 import { useCached, useConfirm } from "./hooks";
 import { Modal } from "./Modal";
-import { instancePlaces, PlacePicker } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker } from "./Places";
 import { ProgressBar, useProgress } from "./Progress";
 import { brief } from "./settings";
 
@@ -42,7 +42,7 @@ export function ShadersView({
   const [pickedFolder, setPickedFolder] = useState<string>();
   const [pickedConfig, setPickedConfig] = useState<string>();
   const picked = mode === "view" ? pickedFolder : pickedConfig;
-  const section = places.find((p) => p.key === picked || p.members?.some((m) => m.name === picked)) ?? places[0];
+  const section = pickPlace(places, picked);
   const scope = section.kind === "root" ? null : section.key;
   const importTo = section.key || "standards/Shared";
   const [list, reload] = useCached<ShaderList>(`shaders:${scope}`, () => api.listShaders(scope), notify);

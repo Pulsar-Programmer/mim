@@ -199,16 +199,33 @@ export function LinkEditor({
   async function apply() {
     if (busy) return;
     setBusy(true);
+    let mutated = false;
     try {
       // first, so links and copies below carry the resolved version
-      await api.writeMerged(...draftList.map(([, d]) => d));
+      if (draftList.length) {
+        await api.writeMerged(...draftList.map(([, d]) => d));
+        setDrafts({});
+        mutated = true;
+      }
       let renamed: string[] = [];
-      if (merge.length) renamed = await api.mergeShared(inst.name, merge.map(nameOf));
+      if (merge.length) {
+        renamed = await api.mergeShared(inst.name, merge.map(nameOf));
+        mutated = true;
+      }
       // before linking, so a folder link can give way to links inside it
-      if (toUnlink.length) await api.unlinkStandard(std.name, inst.name, keep, toUnlink);
+      if (toUnlink.length) {
+        await api.unlinkStandard(std.name, inst.name, keep, toUnlink);
+        mutated = true;
+      }
       const directLinks = toLink.filter((r) => !merge.includes(r));
-      if (directLinks.length) await api.linkStandard(std.name, inst.name, directLinks, true);
-      if (toCopy.length) await api.copyStandard(std.name, inst.name, toCopy);
+      if (directLinks.length) {
+        await api.linkStandard(std.name, inst.name, directLinks, true);
+        mutated = true;
+      }
+      if (toCopy.length) {
+        await api.copyStandard(std.name, inst.name, toCopy);
+        mutated = true;
+      }
       notify(
         [
           draftList.length && `Resolved ${plural(draftList.length, "file")}`,
@@ -227,7 +244,12 @@ export function LinkEditor({
       onClose();
     } catch (e) {
       notify(String(e));
-      setBusy(false);
+      if (mutated) {
+        onDone();
+        onClose();
+      } else {
+        setBusy(false);
+      }
     }
   }
 

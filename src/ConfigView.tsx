@@ -12,7 +12,7 @@ import {
 } from "./api";
 import { brief } from "./settings";
 import { useCached } from "./hooks";
-import { instancePlaces, PlacePicker, StandardAvatar } from "./Places";
+import { instancePlaces, pickPlace, PlacePicker, StandardAvatar } from "./Places";
 import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
 import { Modal } from "./Modal";
 import { NBT } from "./compare";
@@ -121,7 +121,7 @@ export function ConfigView({
     [installations, standards]
   );
   const [picked, setPicked] = useState<string>();
-  const section = places.find((p) => p.key === picked || p.members?.some((m) => m.name === picked)) ?? places[0];
+  const section = pickPlace(places, picked);
   const scope = section.kind === "root" ? null : section.key;
   const isStandard = !!section.std && !section.std.builtin;
   // only an installation's own files can be shared; standards' live in the standard
@@ -149,8 +149,9 @@ export function ConfigView({
     setSharing(null);
   }, [scope]);
   const groupOf = (f: ConfigFile) => allGroups.find((g) => g.files.some((x) => x.path === f.path));
-  const shareFile = (f: ConfigFile) =>
-    setSharing({ mod: groupOf(f)?.mod, files: groupOf(f)?.files ?? [f], picked: [f.rel] });
+  const shareFile = (f: ConfigFile) => {
+    if (canLeaveEditor()) setSharing({ mod: groupOf(f)?.mod, files: groupOf(f)?.files ?? [f], picked: [f.rel] });
+  };
 
   // an installation shows what's standalone; linked files are edited in their standard
   const ownFiles = useMemo(
@@ -251,13 +252,14 @@ export function ConfigView({
                     {shareScope && free.length > 0 && (
                       <button
                         className="cfg-share-btn"
-                        onClick={() =>
-                          setSharing({
-                            mod: g.mod,
-                            files: g.files,
-                            picked: g.mod ? free.map((f) => f.rel) : [],
-                          })
-                        }
+                        onClick={() => {
+                          if (canLeaveEditor())
+                            setSharing({
+                              mod: g.mod,
+                              files: g.files,
+                              picked: g.mod ? free.map((f) => f.rel) : [],
+                            });
+                        }}
                       >
                         {LINK} Share
                       </button>
@@ -537,11 +539,15 @@ function ShareDialog({
   const [diffing, setDiffing] = useState<string | null>(null);
   // resolved files, written only by Share; picking another standard or unticking drops them
   const [drafts, setDrafts] = useState<Record<string, ResolveDraft>>({});
-  useEffect(() => setDrafts({}), [std]);
   useEffect(() => setDrafts((d) => Object.fromEntries(Object.entries(d).filter(([r]) => picked.has(r)))), [picked]);
   const free = files.filter((f) => !f.linked);
   const rels = [...picked];
-  const chosen = standards.find((s) => s.name === std);
+  const activeStd = naming !== null ? (naming.trim() || null) : std;
+  const chosen = activeStd
+    ? standards.find((s) => s.name.toLowerCase() === activeStd.toLowerCase())
+    : undefined;
+  const targetStd = chosen?.name ?? activeStd;
+  useEffect(() => setDrafts({}), [targetStd]);
   // files the standard already has: its copy wins
   const [had, setHad] = useState<string[]>([]);
   const relsKey = rels.join("\n");
@@ -559,24 +565,25 @@ function ShareDialog({
     const n = naming?.trim();
     setNaming(null);
     if (!n) return;
-    if (!standards.some((s) => s.name === n)) setFresh(n);
-    setStd(n);
+    const match = standards.find((s) => s.name.toLowerCase() === n.toLowerCase());
+    if (!match) setFresh(n);
+    setStd(match?.name ?? n);
   }
 
   async function share() {
-    if (!std || !rels.length) return;
+    if (!targetStd || !rels.length) return;
     setBusy(true);
     try {
       // first, while both copies are still there: sharing keeps the standard's copy
       await api.writeMerged(...resolved);
-      if (!chosen) await api.createStandard(std);
-      const blocked = await api.shareConfig(installation, std, rels, inWay.length > 0);
+      if (!chosen) await api.createStandard(targetStd);
+      const blocked = await api.shareConfig(installation, targetStd, rels, inWay.length > 0);
       if (blocked.length && !inWay.length) {
-        notify(`"${std}" already has ${blocked.join(", ")} — pick again to use its copy`);
+        notify(`"${targetStd}" already has ${blocked.join(", ")} — pick again to use its copy`);
         return onDone();
       }
       notify(
-        `Shared ${rels.length === 1 ? rels[0] : `${rels.length} files`} through "${std}"` +
+        `Shared ${rels.length === 1 ? rels[0] : `${rels.length} files`} through "${targetStd}"` +
           (inWay.length ? ` · ${installation}'s own ${inWay.length === 1 ? "copy" : "copies"} moved to Trash` : "") +
           (resolved.length ? ` · ${resolved.length} resolved` : "")
       );
@@ -705,7 +712,7 @@ function ShareDialog({
 
         {inWay.length > 0 && (
           <p className="share-note">
-            "{std}" already has {inWay.map((r) => <code key={r}>{r}</code>)}. Its copy will be used
+            "{targetStd}" already has {inWay.map((r) => <code key={r}>{r}</code>)}. Its copy will be used
             here, and {installation}'s own goes to the Trash.{" "}
             {inWay.filter(canDiff).map((r) => (
               <button key={r} className={`btn small ${drafts[r] ? "primary" : ""}`} onClick={() => setDiffing(r)}>
@@ -719,16 +726,16 @@ function ShareDialog({
           <button className="btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button className="btn primary" onClick={share} disabled={!std || !rels.length || busy}>
+          <button className="btn primary" onClick={share} disabled={!targetStd || !rels.length || busy}>
             {!rels.length
               ? "Pick a file"
-              : !std
+              : !targetStd
                 ? "Pick a standard"
                 : resolved.length
                   ? `Share and save ${resolved.length} resolved`
                   : inWay.length === rels.length
-                  ? `Use ${std}'s copy`
-                  : `Share ${plural(rels.length, "file")} to ${std}`}
+                  ? `Use ${targetStd}'s copy`
+                  : `Share ${plural(rels.length, "file")} to ${targetStd}`}
           </button>
         </footer>
       </div>

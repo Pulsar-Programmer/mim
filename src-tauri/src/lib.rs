@@ -1895,8 +1895,12 @@ fn add_to_standard(
     let shared = standard == SHARED;
     let std = if shared { mc_dir() } else { standard_dir(&standard)? };
     let here = game_dir(from.as_deref())?;
-    let mut names: Vec<String> = names.iter().map(|n| n.trim().trim_matches('/').to_string()).collect();
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    let names: Vec<String> = names
+        .iter()
+        .map(|n| n.trim().trim_matches('/').to_string())
+        .filter(|n| seen.insert(n.clone()))
+        .collect();
     for n in &names {
         let top = n.split('/').next().unwrap_or_default();
         if !valid_dest(n) || (shared && !shared_item_ok(n)) || (!shared && is_version_name(top)) {
@@ -1904,7 +1908,15 @@ fn add_to_standard(
         }
     }
     let blocked = match &from {
-        Some(tag) => add_linked(&here, &std, &names, replace, merge, tag)?,
+        Some(tag) => match add_linked(&here, &std, &names, replace, merge, tag) {
+            Ok(blocked) => blocked,
+            Err(e) => {
+                if !shared && !links_of(&here, &standard).is_empty() {
+                    let _ = add_link(&std, tag);
+                }
+                return Err(e);
+            }
+        },
         None if shared => match names.iter().find(|n| std.join(n).symlink_metadata().is_err()) {
             Some(n) => return Err(format!("the Minecraft folder has no {n}")),
             None => vec![],
@@ -1927,14 +1939,35 @@ fn add_to_standard(
 fn add_linked(inst: &Path, std: &Path, names: &[String], replace: bool, merge: bool, tag: &str) -> CmdResult<Vec<String>> {
     let (dirs, rest): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| {
         let own = inst.join(n);
-        merge && own.is_dir() && !is_link(&own) && std.join(n).is_dir()
+        let dst = std.join(n);
+        merge && !n.contains('/') && own.is_dir() && !is_link(&own) && dst.is_dir()
     });
-    let blocked = share_in(inst, std, &rest, replace)?;
+    let mut dir_pairs = vec![];
+    for n in &dirs {
+        let (own, dst) = (inst.join(n), std.join(n));
+        if rest.iter().any(|entry| Path::new(entry).starts_with(n)) {
+            return Err(format!("Select either {n} or its individual files"));
+        }
+        if is_link(&dst) {
+            return Err(format!("{n} is a linked folder in the Standard"));
+        }
+        if linked_ancestor(inst, &own).is_some() {
+            return Err(format!("{n} is inside a linked folder — relink it under Standards first"));
+        }
+        if linked_ancestor(std, &dst).is_some() {
+            return Err(format!("{n} is inside a linked Standard folder"));
+        }
+        if canon(&own) == canon(&dst) {
+            return Err(format!("{n} is already the same folder"));
+        }
+        dir_pairs.push((dst, n.clone()));
+    }
+    let (pairs, blocked) = share_plan(inst, std, &rest)?;
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
-    let pairs: Vec<_> = dirs.into_iter().map(|n| (std.join(&n), n)).collect();
-    merge_and_link(inst, &pairs, tag)?;
+    merge_and_link(inst, &dir_pairs, tag)?;
+    share_apply(inst, pairs)?;
     Ok(blocked)
 }
 
@@ -2114,7 +2147,7 @@ fn copy_entry(inst: &Path, src: &Path, name: &str) -> CmdResult<()> {
     publish_entries(&[(Some(staged), dest)])
 }
 
-fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResult<Vec<String>> {
+fn share_plan(inst: &Path, std: &Path, names: &[String]) -> CmdResult<(Vec<(PathBuf, PathBuf, String)>, Vec<String>)> {
     let mut pairs = vec![];
     let mut blocked = vec![];
     for n in names {
@@ -2137,9 +2170,10 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
         }
         pairs.push((own, dst, n.clone()));
     }
-    if !blocked.is_empty() && !replace {
-        return Ok(blocked);
-    }
+    Ok((pairs, blocked))
+}
+
+fn share_apply(inst: &Path, pairs: Vec<(PathBuf, PathBuf, String)>) -> CmdResult<()> {
     let mut moves = vec![];
     let result = (|| -> CmdResult<()> {
         for (own, dst, _) in &pairs {
@@ -2161,6 +2195,15 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
         }
         return Err(e);
     }
+    Ok(())
+}
+
+fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResult<Vec<String>> {
+    let (pairs, blocked) = share_plan(inst, std, names)?;
+    if !blocked.is_empty() && !replace {
+        return Ok(blocked);
+    }
+    share_apply(inst, pairs)?;
     Ok(blocked)
 }
 
@@ -5815,7 +5858,8 @@ async fn import_in(links: &[String], installation: &str, only: Option<&str>, p: 
         }
         titles.push(info.title.clone());
         if info.kind == "modpack" {
-            install_mrpack(&info.projects[0], &dir, &game, &loader, &mut report, p).await?;
+            let modpack_id = info.projects.first().ok_or("Modpack is missing its Modrinth ID")?;
+            install_mrpack(modpack_id, &dir, &game, &loader, &mut report, p).await?;
         } else {
             queue.extend(info.projects);
         }
@@ -6532,26 +6576,38 @@ fn set_shader_in(game: &Path, file: Option<&str>) -> CmdResult<()> {
     if file.is_some_and(|f| f.is_empty() || f.contains(['/', '\\', '\n', '\r'])) {
         return Err("That isn't a shader pack name".into());
     }
-    let mut wrote = false;
+    let mut backups = vec![];
+    let mut writes = vec![];
     for rel in [IRIS_CONFIG, OPTIFINE_CONFIG] {
         let p = game.join(rel);
         let Ok(text) = fs::read_to_string(&p) else { continue };
+        let target = if is_link(&p) { fs::canonicalize(&p).map_err(err)? } else { p };
         let next = if rel == IRIS_CONFIG {
             let t = prop_set(&text, "enableShaders", if file.is_some() { "true" } else { "false" });
             file.map_or(t.clone(), |f| prop_set(&t, "shaderPack", f))
         } else {
             prop_set(&text, "shaderPack", file.unwrap_or("OFF"))
         };
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        fs::copy(&p, p.with_file_name(format!("{name}.bak"))).map_err(err)?;
-        fs::write(&p, next).map_err(err)?;
-        wrote = true;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let bak = target.with_file_name(format!("{name}.bak"));
+        backups.push((target.clone(), bak, text));
+        writes.push((target, next));
     }
-    if wrote {
-        Ok(())
-    } else {
-        Err("Launch this instance once with Iris or OptiFine, then pick a shader here".into())
+    if writes.is_empty() {
+        return Err("Launch this instance once with Iris or OptiFine, then pick a shader here".into());
     }
+    for (_, bak, text) in &backups {
+        write_atomic(bak, text.as_bytes()).map_err(err)?;
+    }
+    for (i, (target, next)) in writes.iter().enumerate() {
+        if let Err(e) = write_atomic(target, next.as_bytes()) {
+            for (prev, _, orig) in backups[..i].iter().rev() {
+                let _ = write_atomic(prev, orig.as_bytes());
+            }
+            return Err(err(e));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -6575,6 +6631,8 @@ fn list_shaders(installation: Option<String>) -> CmdResult<ShaderList> {
 #[tauri::command(async)]
 fn set_shader(installation: Option<String>, file: Option<String>) -> CmdResult<()> {
     let _standards = try_standards_write()?;
+    let _config = CONFIG_WRITES.lock().map_err(err)?;
+    let _options = OPTIONS_WRITE.lock().map_err(err)?;
     set_shader_in(&scope_dir(installation.as_deref())?, file.as_deref())
 }
 
@@ -6968,7 +7026,7 @@ fn move_profile_in(mc: &Path, id: &str) -> CmdResult<String> {
     let p = file["profiles"].get(id).filter(|p| p.is_object()).ok_or("no such profile")?;
     let dir = profile_dir(mc, p);
     let insts = mc.join("installations");
-    if dir == canon(mc) {
+    if canon(mc).starts_with(&dir) {
         return Err("it uses the Minecraft folder itself — archive it instead".into());
     }
     if !dir.is_dir() {
@@ -9322,6 +9380,73 @@ mod tests {
         assert!(!imported.starts_with('.'));
         assert_eq!(imported, "secret");
         assert!(saves.join("secret/level.dat").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn add_to_standard_merge_rejects_nested_and_linked_folders() {
+        let root = temp_root("add-linked-guards");
+        let inst = root.join("installations/Alpha");
+        let std = root.join("standards/Pack");
+        fs::create_dir_all(std.join("saves/World1")).unwrap();
+        fs::write(std.join("saves/World1/level.dat"), "keep").unwrap();
+        fs::create_dir_all(&inst).unwrap();
+        symlink(std.join("saves"), inst.join("saves")).unwrap();
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+
+        let err = add_to_standard("Pack".into(), Some("Alpha".into()), vec!["saves/World1".into()], false, true);
+        assert!(err.is_err());
+        assert!(!std.join("saves/World1").is_symlink());
+        assert_eq!(fs::read_to_string(std.join("saves/World1/level.dat")).unwrap(), "keep");
+
+        // Linked destination folder in the standard cannot be merged into either.
+        let other = root.join("other_saves");
+        fs::create_dir_all(&other).unwrap();
+        symlink(&other, std.join("other")).unwrap();
+        fs::create_dir_all(inst.join("other")).unwrap();
+        fs::write(inst.join("other/data.txt"), "own").unwrap();
+        assert!(add_to_standard("Pack".into(), Some("Alpha".into()), vec!["other".into()], false, true).is_err());
+        assert_eq!(fs::read_to_string(inst.join("other/data.txt")).unwrap(), "own");
+
+        fs::create_dir_all(inst.join("config")).unwrap();
+        fs::create_dir_all(std.join("config")).unwrap();
+        fs::write(inst.join("config/mod.json"), "{}").unwrap();
+        assert!(add_to_standard("Pack".into(), Some("Alpha".into()), vec!["config".into(), "config/mod.json".into()], true, true).is_err());
+        assert_eq!(fs::read_to_string(inst.join("config/mod.json")).unwrap(), "{}");
+        assert!(!std.join("config/mod.json").exists());
+
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn set_shader_follows_symlinked_config_and_backs_up_target() {
+        let root = temp_root("shader-link");
+        let (std, inst) = (root.join("standards/Pack"), root.join("installations/Alpha"));
+        fs::create_dir_all(std.join("config")).unwrap();
+        fs::create_dir_all(inst.join("config")).unwrap();
+        fs::write(std.join("config/iris.properties"), "enableShaders=false\n").unwrap();
+        symlink(std.join("config/iris.properties"), inst.join("config/iris.properties")).unwrap();
+
+        set_shader_in(&inst, Some("Complementary.zip")).unwrap();
+        assert!(inst.join("config/iris.properties").is_symlink());
+        assert!(!inst.join("config/iris.properties.bak").exists());
+        assert!(std.join("config/iris.properties.bak").is_file());
+        assert_eq!(active_shader(&std).as_deref(), Some("Complementary.zip"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn move_profile_rejects_minecraft_ancestor() {
+        let root = temp_root("move-ancestor");
+        let mc = root.join("mc");
+        fs::create_dir_all(&mc).unwrap();
+        fs::write(
+            mc.join("launcher_profiles.json"),
+            json!({"profiles": {"p1": {"name": "RootParent", "gameDir": root.to_string_lossy()}}}).to_string(),
+        )
+        .unwrap();
+        assert!(move_profile_in(&mc, "p1").is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -29,7 +29,7 @@ import { ScreenshotsView } from "./ScreenshotsView";
 import { ShadersView } from "./ShadersView";
 import { SettingsView } from "./SettingsView";
 import { ProfilesView } from "./ProfilesView";
-import { instancePlaces, PlaceChip, PlacePicker, StandardAvatar, nameGradient } from "./Places";
+import { instancePlaces, pickPlace, PlaceChip, PlacePicker, StandardAvatar, nameGradient } from "./Places";
 import { ProgressBar, useProgress } from "./Progress";
 import { PacksView } from "./PacksView";
 import { UpdateButton } from "./UpdateButton";
@@ -1726,7 +1726,7 @@ function LogsView({
     [installations, standards]
   );
   const [picked, setPicked] = useState<string>();
-  const section = places.find((p) => p.key === picked || p.members?.some((m) => m.name === picked)) ?? places[0];
+  const section = pickPlace(places, picked);
   const scope = section.kind === "root" ? null : section.key;
   const [logs = [], load] = useCached<LogEntry[]>(
     `logs:${scope}`,

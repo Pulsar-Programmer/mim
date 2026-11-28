@@ -183,6 +183,12 @@ export const stdScope = (name: string) => `standards/${name}`;
 /** A scope or location, as a person reads it. */
 export const scopeName = (scope: string) => scope.replace(/^standards\//, "");
 
+/** Exact key match first, then a standard that now holds the picked installation. */
+export const pickPlace = (places: Place[], key: string | undefined): Place =>
+  places.find((p) => p.key === key) ??
+  places.find((p) => p.members?.some((m) => m.name === key)) ??
+  places[0];
+
 /**
  * The bar: every standard first, each with the installations using its `item`,
  * then installations only where their `item` is standalone.

@@ -482,9 +482,9 @@ export function LinkWizard({
           tick(`Applying to ${i.name}`);
           if (relinkFirst(i.name)) await api.linkFolder(name, i.name, "config", allConfigRels, true);
           if (rels("link").length) await api.linkStandard(name, i.name, rels("link"), true);
-          // after the per-file links, which free a config/ that's linked from elsewhere
-          for (const f of wholeDirs) if (relsIn(f).length) await api.linkFolder(name, i.name, f, relsIn(f), true);
           if (rels("clone").length) await api.copyStandard(name, i.name, rels("clone"));
+          // after per-file links and copies, which free a config/ that's linked from elsewhere
+          for (const f of wholeDirs) if (relsIn(f).length) await api.linkFolder(name, i.name, f, relsIn(f), true);
         }
       }
       for (const i of folders.length ? pickedList : []) {
