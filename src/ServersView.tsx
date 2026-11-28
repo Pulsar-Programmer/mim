@@ -1,4 +1,4 @@
-import { PointerEvent as RPointerEvent, useEffect, useRef, useState } from "react";
+import { MouseEvent as RMouseEvent, PointerEvent as RPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { api, Installation, Ping, Server, ServerList, Standard } from "./api";
 import { instancePlaces, PlacePicker } from "./Places";
 import { brief } from "./settings";
@@ -6,6 +6,10 @@ import { useCached, useConfirm } from "./hooks";
 
 // pings survive view switches; refresh re-pings
 const pings = new Map<string, Ping | "offline">();
+const noServers: Server[] = [];
+const bulkRemoveKey = "bulk-remove";
+let serverWrite: Promise<void> | null = null;
+let serverWriteVersion = 0;
 
 function iconSrc(s: Server, ping?: Ping | "offline"): string | null {
   if (ping && ping !== "offline" && ping.favicon) return ping.favicon;
@@ -31,13 +35,13 @@ function moved<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
-/** Rows keep their identity through a reorder, even with duplicate addresses. */
-function rowKeys(servers: Server[]): string[] {
+function rowKeys(path: string | undefined, servers: Server[]): string[] {
   const seen = new Map<string, number>();
   return servers.map((s) => {
-    const n = seen.get(s.ip) ?? 0;
-    seen.set(s.ip, n + 1);
-    return `${s.ip}#${n}`;
+    const entry = JSON.stringify([path, s.name, s.ip, s.icon, s.accept_textures, s.hidden]);
+    const n = seen.get(entry) ?? 0;
+    seen.set(entry, n + 1);
+    return `${entry}#${n}`;
   });
 }
 
@@ -66,10 +70,14 @@ export function ServersView({
   const [drag, setDrag] = useState<Drag | null>(null);
   // shows a reorder immediately, until the saved list comes back
   const [pending, setPending] = useState<{ path: string; servers: Server[] } | null>(null);
-  const saving = useRef(0);
-  const writes = useRef<Promise<unknown>>(Promise.resolve());
+  const [busy, setBusy] = useState(() => serverWrite !== null);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const editingDisabled = busy || needsRefresh;
   const listEl = useRef<HTMLUListElement>(null);
   const refocus = useRef<number | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const lastClicked = useRef<string | null>(null);
+  const allCheckRef = useRef<HTMLInputElement>(null);
 
   const [standards = [], reloadStandards] = useCached<Standard[]>("standards", api.listStandards, notify);
   const keyOf = (l: ServerList) => l.installation ?? "";
@@ -82,13 +90,38 @@ export function ServersView({
   const sharers = (section.members ?? []).map((m) => m.name);
   const nameOf = (l: ServerList) => places.find((p) => p.key === keyOf(l))?.label ?? l.label;
   const others = lists.filter((l) => l !== list && places.some((p) => p.key === keyOf(l)));
-  const servers = pending && pending.path === list?.path ? pending.servers : (list?.servers ?? []);
-  const keys = rowKeys(servers);
-  const { armed, confirm } = useConfirm(notify, reload);
+  const servers = pending && pending.path === list?.path ? pending.servers : (list?.servers ?? noServers);
+  const keys = useMemo(() => rowKeys(list?.path, servers), [list?.path, servers]);
+  const { armed, confirm, disarm } = useConfirm(notify);
+
+  const validKeys = new Set(keys);
+  const pickedKeys = new Set([...picked].filter((k) => validKeys.has(k)));
+  const pickedServers = servers.filter((_, i) => pickedKeys.has(keys[i]));
+  const allSelected = servers.length > 0 && pickedServers.length === servers.length;
+  const someSelected = pickedServers.length > 0 && !allSelected;
 
   useEffect(() => {
-    if (saving.current === 0) setPending(null);
-  }, [lists]);
+    if (allCheckRef.current) allCheckRef.current.indeterminate = someSelected;
+  }, [someSelected]);
+
+  useEffect(() => {
+    if (pickedServers.length === 0 || drag || busy) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") clearPicked();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [pickedServers.length, drag, busy]);
+
+  useEffect(() => {
+    // A write can outlive this view if the user navigates away and back.
+    if (serverWrite) {
+      serverWrite.then(reload).then((loaded) => {
+        setNeedsRefresh(!loaded);
+        setBusy(false);
+      });
+    }
+  }, [reload]);
 
   useEffect(() => {
     if (refocus.current == null) return;
@@ -111,49 +144,152 @@ export function ServersView({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => pingAll(), [list?.path, list?.servers.length]);
 
-  async function save(next: Server[], msg: string, target = list) {
+  function mutate(run: () => Promise<string>) {
+    if (editingDisabled || serverWrite) return;
+    setBusy(true);
+    serverWriteVersion++;
+    disarm(bulkRemoveKey);
+    // Keep the guard through reload so another action can't write an old list back.
+    serverWrite = Promise.resolve()
+      .then(run)
+      .then(notify, (e) => notify(String(e)))
+      .then(reload)
+      .then((loaded) => setNeedsRefresh(!loaded))
+      .finally(() => {
+        serverWrite = null;
+        setPending(null);
+        setBusy(false);
+        reloadStandards();
+      });
+    return serverWrite;
+  }
+
+  function save(next: Server[], msg: string, target = list, onSaved?: () => void) {
     if (!target) return;
-    saving.current++;
-    // one at a time, so quick drags can't land out of order
-    const write = writes.current.then(() => api.writeServers(target.installation, next));
-    writes.current = write.catch(() => {});
-    try {
-      await write;
-      notify(msg);
-    } catch (e) {
-      setPending(null);
-      notify(String(e));
-    } finally {
-      saving.current--;
-      reload();
-      reloadStandards();
-    }
+    return mutate(async () => {
+      await api.writeServers(target.installation, next);
+      onSaved?.();
+      return msg;
+    });
   }
 
   function reorder(from: number, to: number) {
-    if (!list || from === to) return;
+    if (!list || from === to || editingDisabled || serverWrite) return;
     const next = moved(servers, from, to);
+    const previousAnchor = lastClicked.current;
+    const previousPicked = picked;
+    const movedKeys = moved(keys, from, to);
+    const nextKeys = rowKeys(list.path, next);
+    // Carry the selection even when two entries match in every field.
+    setPicked(new Set(nextKeys.filter((_, i) => pickedKeys.has(movedKeys[i]))));
+    lastClicked.current = nextKeys[movedKeys.indexOf(previousAnchor ?? "")] ?? null;
     setForm(null);
     setPending({ path: list.path, servers: next });
-    save(next, "Reordered");
+    return mutate(async () => {
+      try {
+        await api.writeServers(list.installation, next);
+      } catch (e) {
+        setPicked(previousPicked);
+        lastClicked.current = previousAnchor;
+        throw e;
+      }
+      return "Reordered";
+    });
   }
 
-  async function setArchived(s: Server, archived: boolean) {
+  function setArchived(s: Server, archived: boolean) {
     if (!list) return;
-    setForm(null);
-    try {
-      await writes.current;
+    return mutate(async () => {
+      setForm(null);
       await api.setServerArchived(list.installation, s, archived);
-      notify(archived ? `Archived ${s.name}` : `Restored ${s.name}`);
-    } catch (e) {
-      notify(String(e));
+      clearPicked();
+      return archived ? `Archived ${s.name}` : `Restored ${s.name}`;
+    });
+  }
+
+  function clearPicked() {
+    disarm(bulkRemoveKey);
+    setPicked(new Set());
+    lastClicked.current = null;
+  }
+
+  function toggleAll() {
+    disarm(bulkRemoveKey);
+    setPicked(allSelected ? new Set() : new Set(keys));
+    lastClicked.current = null;
+  }
+
+  function toggleRow(i: number, e: RMouseEvent<HTMLInputElement>) {
+    disarm(bulkRemoveKey);
+    const key = keys[i];
+    const anchor = lastClicked.current == null ? -1 : keys.indexOf(lastClicked.current);
+    if (e.shiftKey && anchor >= 0) {
+      const a = Math.min(anchor, i);
+      const b = Math.max(anchor, i);
+      const next = new Set(pickedKeys);
+      for (let idx = a; idx <= b; idx++) next.add(keys[idx]);
+      setPicked(next);
+    } else {
+      const next = new Set(pickedKeys);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      setPicked(next);
+      lastClicked.current = key;
     }
-    reload();
-    reloadStandards();
+  }
+
+  function archivePicked() {
+    if (!list || pickedServers.length === 0) return;
+    return mutate(async () => {
+      setForm(null);
+      await api.setServersArchived(list.installation, pickedServers, true);
+      clearPicked();
+      return `Archived ${pickedServers.length} server${pickedServers.length === 1 ? "" : "s"}`;
+    });
+  }
+
+  function copyPickedTo(key: string) {
+    const target = lists.find((l) => keyOf(l) === key);
+    if (!target || pickedServers.length === 0) return;
+    const name = nameOf(target);
+    const toCopy = pickedServers.filter((s) => !target.servers.some((t) => same(t, s)));
+    if (toCopy.length === 0) {
+      return notify(
+        `${name} already has ${pickedServers.length === 1 ? pickedServers[0].name : "all selected servers"}`
+      );
+    }
+    return save(
+      [...target.servers, ...toCopy],
+      `Copied ${toCopy.length} server${toCopy.length === 1 ? "" : "s"} to ${name}`,
+      target,
+      clearPicked
+    );
+  }
+
+  function removePicked() {
+    if (!list || pickedServers.length === 0) return;
+    const remaining = servers.filter((_, i) => !pickedKeys.has(keys[i]));
+    const count = pickedServers.length;
+    setForm(null);
+    return save(
+      remaining,
+      brief(`Removed ${count} server${count === 1 ? "" : "s"} — they're still in the backup`),
+      list,
+      clearPicked
+    );
+  }
+
+  function copyPickedAddresses() {
+    if (pickedServers.length === 0) return;
+    const text = pickedServers.map((s) => s.ip).join("\n");
+    navigator.clipboard
+      .writeText(text)
+      .then(() => notify(`Copied ${pickedServers.length} address${pickedServers.length === 1 ? "" : "es"}`));
   }
 
   function startDrag(e: RPointerEvent<HTMLLIElement>, from: number) {
-    if (e.button !== 0 || (e.target as Element).closest("button:not(.server-grip), select, code")) return;
+    if (editingDisabled || serverWrite) return;
+    if (e.button !== 0 || (e.target as Element).closest("button:not(.server-grip), select, code, input, label")) return;
     const rows = Array.from(listEl.current?.children ?? []) as HTMLElement[];
     const scroller = listEl.current?.closest<HTMLElement>(".content");
     if (rows.length < 2 || !scroller) return;
@@ -163,6 +299,7 @@ export function ServersView({
     const maxDy = boxes[boxes.length - 1].bottom - boxes[from].bottom;
     const startY = e.clientY;
     const startScroll = scroller.scrollTop;
+    const version = serverWriteVersion;
     let y = startY;
     let to = from;
     let frame = 0;
@@ -189,7 +326,7 @@ export function ServersView({
       window.removeEventListener("keydown", onKey);
       cancelAnimationFrame(frame);
       setDrag(null);
-      if (commit && frame) reorder(from, to);
+      if (commit && frame && version === serverWriteVersion) reorder(from, to);
     };
     const onUp = () => finish(true);
     const onCancel = () => finish(false);
@@ -214,7 +351,7 @@ export function ServersView({
     if (form.index == null) next.push(entry);
     else next[form.index] = entry;
     setForm(null);
-    save(next, form.index == null ? `Added ${entry.name}` : `Updated ${entry.name}`);
+    save(next, form.index == null ? `Added ${entry.name}` : `Updated ${entry.name}`, list, clearPicked);
   }
 
   function copyTo(s: Server, key: string) {
@@ -237,10 +374,17 @@ export function ServersView({
           <p className="sub">servers.dat, per game folder</p>
         </div>
         <div className="row-inline">
-          <button className="btn" onClick={() => pingAll(true)}>
+          <button className="btn" disabled={busy} onClick={async () => {
+            if (needsRefresh) {
+              setBusy(true);
+              setNeedsRefresh(!(await reload()));
+              setBusy(false);
+            }
+            pingAll(true);
+          }}>
             Refresh
           </button>
-          <button className="btn primary" onClick={() => setForm({ index: null, name: "", ip: "" })}>
+          <button className="btn primary" disabled={editingDisabled} onClick={() => setForm({ index: null, name: "", ip: "" })}>
             + Add Server
           </button>
         </div>
@@ -252,6 +396,7 @@ export function ServersView({
         onChange={(k) => {
           setSelected(k);
           setForm(null);
+          clearPicked();
         }}
       />
       <div className="options-layout">
@@ -278,7 +423,7 @@ export function ServersView({
                 onChange={(e) => setForm({ ...form, ip: e.target.value })}
                 onKeyDown={(e) => e.key === "Enter" && submitForm()}
               />
-              <button className="btn primary" onClick={submitForm}>
+              <button className="btn primary" disabled={editingDisabled} onClick={submitForm}>
                 {form.index == null ? "Add" : "Save"}
               </button>
               <button className="linklike" onClick={() => setForm(null)}>
@@ -287,23 +432,40 @@ export function ServersView({
             </div>
           )}
 
+          {servers.length > 0 && (
+            <div className="server-toolbar">
+              <label className="inline-check">
+                <input ref={allCheckRef} type="checkbox" checked={allSelected} disabled={busy} onChange={toggleAll} />
+                Select all
+              </label>
+              {pickedServers.length > 0 && (
+                <span className="hint">
+                  {pickedServers.length} of {servers.length} selected
+                </span>
+              )}
+            </div>
+          )}
+
           <ul ref={listEl} className={`server-list${drag ? " dragging" : ""}`}>
             {servers.map((s, i) => {
               const p = pings.get(s.ip);
               const icon = iconSrc(s, p);
               const shift = drag ? rowShift(i, drag) : 0;
+              const isPicked = pickedKeys.has(keys[i]);
               return (
                 <li
                   key={keys[i]}
-                  className={`server${drag?.from === i ? " lifted" : ""}`}
+                  className={`server${drag?.from === i ? " lifted" : ""}${isPicked ? " selected" : ""}`}
                   style={shift ? { transform: `translateY(${shift}px)` } : undefined}
                   onPointerDown={(e) => startDrag(e, i)}
                 >
                   <button
                     className="server-grip"
                     aria-label={`Reorder ${s.name}. Use the up and down arrow keys.`}
+                    aria-disabled={editingDisabled}
                     title="Drag to reorder, or use the arrow keys"
                     onKeyDown={(e) => {
+                      if (editingDisabled || serverWrite) return;
                       const to = e.key === "ArrowUp" ? i - 1 : e.key === "ArrowDown" ? i + 1 : -1;
                       if (to < 0 || to >= servers.length) return;
                       e.preventDefault();
@@ -313,6 +475,15 @@ export function ServersView({
                   >
                     ⋮⋮
                   </button>
+                  <input
+                    type="checkbox"
+                    className="server-check"
+                    aria-label={`Select ${s.name}`}
+                    checked={isPicked}
+                    disabled={busy}
+                    onChange={() => {}}
+                    onClick={(e) => toggleRow(i, e)}
+                  />
                   <div className="server-icon" style={icon ? { backgroundImage: `url(${icon})` } : undefined}>
                     {!icon && s.name[0]}
                   </div>
@@ -334,10 +505,11 @@ export function ServersView({
                     </div>
                   </div>
                   <div className="server-actions">
-                    <button onClick={() => setForm({ index: i, name: s.name, ip: s.ip })}>Edit</button>
-                    <button onClick={() => setArchived(s, true)}>Archive</button>
+                    <button disabled={editingDisabled} onClick={() => setForm({ index: i, name: s.name, ip: s.ip })}>Edit</button>
+                    <button disabled={editingDisabled} onClick={() => setArchived(s, true)}>Archive</button>
                     <select
                       value=""
+                      disabled={editingDisabled}
                       aria-label={`More actions for ${s.name}`}
                       title="More"
                       onChange={(e) => {
@@ -345,7 +517,9 @@ export function ServersView({
                         if (v === "remove") {
                           save(
                             servers.filter((_, j) => j !== i),
-                            brief(`Removed ${s.name} — it's still in the backup`)
+                            brief(`Removed ${s.name} — it's still in the backup`),
+                            list,
+                            clearPicked
                           );
                         } else if (v) copyTo(s, v.slice(5));
                       }}
@@ -410,14 +584,15 @@ export function ServersView({
                         </div>
                       </div>
                       <div className="server-actions">
-                        <button onClick={() => setArchived(s, false)}>Restore</button>
+                        <button disabled={editingDisabled} onClick={() => setArchived(s, false)}>Restore</button>
                         <button
                           className={`danger${armed === armKey ? " armed" : ""}`}
+                          disabled={editingDisabled}
                           onClick={() =>
-                            confirm(armKey, async () => {
+                            confirm(armKey, () => mutate(async () => {
                               await api.deleteArchivedServer(list.installation, s);
                               return `Deleted ${s.name}`;
-                            })
+                            }))
                           }
                         >
                           {armed === armKey ? "Confirm delete" : "Delete"}
@@ -445,7 +620,7 @@ export function ServersView({
                         {b.name} <code>{b.ip}</code>
                       </span>
                       {missing ? (
-                        <button className="linklike" onClick={() => save([...servers, b], `Restored ${b.name}`)}>
+                        <button className="linklike" disabled={editingDisabled} onClick={() => save([...servers, b], `Restored ${b.name}`)}>
                           restore
                         </button>
                       ) : (
@@ -457,15 +632,12 @@ export function ServersView({
               </ul>
               <button
                 className="btn small backup-restore"
-                onClick={async () => {
-                  try {
-                    await api.restoreServersBackup(list.installation);
-                    notify(brief("Swapped in the backup — the current list is now the backup"));
-                    reload();
-                  } catch (e) {
-                    notify(String(e));
-                  }
-                }}
+                disabled={editingDisabled}
+                onClick={() => mutate(async () => {
+                  await api.restoreServersBackup(list.installation);
+                  clearPicked();
+                  return brief("Swapped in the backup — the current list is now the backup");
+                })}
               >
                 Restore whole backup
               </button>
@@ -477,6 +649,51 @@ export function ServersView({
           </p>
         </section>
       </div>
+
+      {pickedServers.length > 0 && (
+        <div className="select-bar">
+          <span>
+            <b>{pickedServers.length}</b> selected
+          </span>
+          <button className="linklike" disabled={busy} onClick={toggleAll}>
+            {allSelected ? "none" : "all"}
+          </button>
+          <button className="linklike" disabled={editingDisabled} onClick={archivePicked}>
+            Archive
+          </button>
+          {others.length > 0 && (
+            <select
+              className="select-bar-pick"
+              value=""
+              disabled={editingDisabled}
+              aria-label="Copy selected servers to"
+              onChange={(e) => {
+                if (e.target.value) copyPickedTo(e.target.value.slice(5));
+              }}
+            >
+              <option value="">Copy to…</option>
+              {others.map((l) => (
+                <option key={l.path} value={`copy:${keyOf(l)}`}>
+                  {nameOf(l)}
+                </option>
+              ))}
+            </select>
+          )}
+          <button className="linklike" onClick={copyPickedAddresses}>
+            Copy IPs
+          </button>
+          <button
+            className="linklike danger-link"
+            disabled={editingDisabled}
+            onClick={() => confirm(bulkRemoveKey, removePicked)}
+          >
+            {armed === bulkRemoveKey ? `Remove ${pickedServers.length}?` : "Remove"}
+          </button>
+          <button className="select-x" disabled={busy} onClick={clearPicked} aria-label="Done selecting">
+            ✕
+          </button>
+        </div>
+      )}
     </>
   );
 }

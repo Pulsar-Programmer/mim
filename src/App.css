@@ -1598,7 +1598,31 @@ button.chip:disabled {
 .server:first-child { border-radius: var(--radius) var(--radius) 0 0; }
 .server:last-child { border-bottom: none; border-radius: 0 0 var(--radius) var(--radius); }
 .server:only-child { border-radius: var(--radius); }
-.server:hover { background: var(--warm); }
+.server:hover,
+.server.selected { background: var(--warm); }
+
+.server-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  padding: 0 4px;
+}
+
+.server-toolbar .inline-check {
+  cursor: pointer;
+  font-size: 12.5px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.server-check {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
 
 .server-list.dragging .server {
   cursor: grabbing;
@@ -2330,6 +2354,29 @@ kbd {
 
 .select-bar .danger-link {
   color: #ff9a85;
+}
+
+.select-bar-pick {
+  width: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--bg);
+  font-family: var(--body);
+  font-size: 13px;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
+.select-bar-pick:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.select-bar-pick option,
+.select-bar-pick optgroup {
+  color: var(--ink);
+  background: var(--card);
 }
 
 .select-x {

@@ -528,6 +528,8 @@ export const api = {
     invoke<void>("write_servers", { installation, servers }),
   setServerArchived: (installation: string | null, server: Server, archived: boolean) =>
     invoke<void>("set_server_archived", { installation, server, archived }),
+  setServersArchived: (installation: string | null, servers: Server[], archived: boolean) =>
+    invoke<void>("set_servers_archived", { installation, servers, archived }),
   deleteArchivedServer: (installation: string | null, server: Server) =>
     invoke<void>("delete_archived_server", { installation, server }),
   restoreServersBackup: (installation: string | null) =>

@@ -3735,26 +3735,41 @@ fn take_server(list: &mut Vec<Server>, s: &Server) -> CmdResult<Server> {
     Ok(list.remove(i))
 }
 
-/// Writes the list gaining the server first: a failure leaves a duplicate, never a loss.
-fn set_server_archived_in(dir: &Path, server: &Server, archived: bool) -> CmdResult<()> {
+/// Writes the list gaining the server(s) first: a failure leaves a duplicate, never a loss.
+fn set_servers_archived_in(dir: &Path, servers: &[Server], archived: bool) -> CmdResult<()> {
+    if servers.is_empty() {
+        return Ok(());
+    }
     let mut active = read_servers(&dir.join("servers.dat"));
     let mut stored = read_archived(dir)?;
     if archived {
-        let s = take_server(&mut active, server)?;
-        stored.push(s);
+        for server in servers {
+            stored.push(take_server(&mut active, server)?);
+        }
         write_archived(dir, &stored)?;
         store_servers(dir, &active)
     } else {
-        let s = take_server(&mut stored, server)?;
-        active.push(s);
+        for server in servers {
+            active.push(take_server(&mut stored, server)?);
+        }
         store_servers(dir, &active)?;
         write_archived(dir, &stored)
     }
 }
 
+#[cfg(test)]
+fn set_server_archived_in(dir: &Path, server: &Server, archived: bool) -> CmdResult<()> {
+    set_servers_archived_in(dir, std::slice::from_ref(server), archived)
+}
+
 #[tauri::command(async)]
 fn set_server_archived(installation: Option<String>, server: Server, archived: bool) -> CmdResult<()> {
-    set_server_archived_in(&scope_dir(installation.as_deref())?, &server, archived)
+    set_servers_archived_in(&scope_dir(installation.as_deref())?, &[server], archived)
+}
+
+#[tauri::command(async)]
+fn set_servers_archived(installation: Option<String>, servers: Vec<Server>, archived: bool) -> CmdResult<()> {
+    set_servers_archived_in(&scope_dir(installation.as_deref())?, &servers, archived)
 }
 
 #[tauri::command(async)]
@@ -7004,6 +7019,17 @@ mod tests {
         assert!(set_server_archived_in(&dir, &a, true).is_err());
         assert_eq!(fs::read_to_string(archive_file(&dir)).unwrap(), "not json");
         assert_eq!(read_servers(&dir.join("servers.dat")).len(), 3);
+
+        // batch archive preserves pre-batch backup and moves all selected servers
+        fs::remove_file(archive_file(&dir)).unwrap();
+        set_servers_archived_in(&dir, &[c.clone(), a.clone()], true).unwrap();
+        assert_eq!(read_servers(&dir.join("servers.dat")), [b.clone()]);
+        assert_eq!(read_archived(&dir).unwrap(), [c.clone(), a.clone()]);
+        assert_eq!(read_servers(&dir.join("servers.dat_old")).len(), 3);
+
+        set_servers_archived_in(&dir, &[c.clone(), a.clone()], false).unwrap();
+        assert_eq!(read_servers(&dir.join("servers.dat")), [b, c, a]);
+        assert!(read_archived(&dir).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7781,6 +7807,7 @@ pub fn run() {
             list_servers,
             write_servers,
             set_server_archived,
+            set_servers_archived,
             delete_archived_server,
             restore_servers_backup,
             ping_server,
