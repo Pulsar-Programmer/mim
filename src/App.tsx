@@ -252,7 +252,7 @@ function App() {
           />
         )}
         {view === "standards" && (
-          <StandardsView notify={notify} installations={installations} />
+          <StandardsView notify={notify} installations={installations} onChanged={refresh} />
         )}
         {view === "packs" && <PacksView notify={notify} installations={installations} />}
         {view === "folder" && (
@@ -1136,13 +1136,19 @@ function StandardLinks({
 function StandardsView({
   notify,
   installations,
+  onChanged,
 }: {
   notify: (m: string) => void;
   installations: Installation[];
+  onChanged: () => void;
 }) {
   const [standards = [], load] = useCached<Standard[]>("standards", api.listStandards, notify);
   const [newName, setNewName] = useState("");
-  const { armed, confirm } = useConfirm(notify, load);
+  const refresh = () => {
+    load();
+    onChanged();
+  };
+  const { armed, confirm } = useConfirm(notify, refresh);
   // the link editor, open for one standard and installation
   const [editing, setEditing] = useState<{ s: Standard; i: Installation } | null>(null);
   const [adding, setAdding] = useState<Standard | null>(null);
@@ -1158,7 +1164,7 @@ function StandardsView({
     try {
       await api.renameStandard(s.name, to.trim());
       notify(brief(`Renamed to "${to.trim()}" — linked installations follow`));
-      load();
+      refresh();
     } catch (e) {
       notify(String(e));
     }
@@ -1300,7 +1306,7 @@ function StandardsView({
           inst={editing.i}
           notify={notify}
           onClose={() => setEditing(null)}
-          onDone={load}
+          onDone={refresh}
         />
       )}
       {removing && (
@@ -1309,7 +1315,7 @@ function StandardsView({
           rels={removing.rels}
           notify={notify}
           onClose={() => setRemoving(null)}
-          onDone={load}
+          onDone={refresh}
         />
       )}
       {adding && (
@@ -1318,7 +1324,7 @@ function StandardsView({
           installations={installations}
           notify={notify}
           onClose={() => setAdding(null)}
-          onDone={load}
+          onDone={refresh}
         />
       )}
     </>
