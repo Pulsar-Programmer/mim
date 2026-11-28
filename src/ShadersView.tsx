@@ -69,9 +69,10 @@ export function ShadersView({
   const [sort, setSort] = useState<"name" | "newest" | "size">("name");
   const [link, setLink] = useState("");
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [report, setReport] = useState<ImportReport | null>(null);
   const [open, setOpen] = useState<Open | null>(null);
-  const progress = useProgress(busy);
+  const progress = useProgress(importing);
 
   const byFile = useMemo(
     () => new Map([...userPacks, ...(list?.packs ?? [])].map((p) => [p.file, p])),
@@ -96,6 +97,8 @@ export function ShadersView({
   const off = matching.filter((p) => p.file !== active);
 
   async function choose(file: string | null) {
+    if (busy) return;
+    setBusy(true);
     try {
       const what = file ? `Turning on ${packName(file)}` : "Turning shaders off";
       if (!(await okToChangeShared(list?.configs ?? [], what, true))) return;
@@ -103,28 +106,36 @@ export function ShadersView({
       refresh();
     } catch (e) {
       notify(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
   async function add() {
-    const files = await openDialog({
-      multiple: true,
-      title: "Add shader packs",
-      filters: [{ name: "Shader pack", extensions: ["zip"] }],
-    });
-    if (!files || files.length === 0) return;
+    if (busy) return;
+    setBusy(true);
     try {
+      const files = await openDialog({
+        multiple: true,
+        title: "Add shader packs",
+        filters: [{ name: "Shader pack", extensions: ["zip"] }],
+      });
+      if (!files || files.length === 0) return;
       const n = await api.addShaders(scope, files as string[]);
       notify(`Added ${n} shader${n === 1 ? "" : "s"}`);
       refresh();
       reloadGallery();
     } catch (e) {
       notify(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
   async function importLinks() {
+    if (busy) return;
     setBusy(true);
+    setImporting(true);
     setReport(null);
     try {
       const r = await api.importLinks(splitLinks(link), importTo, "shader");
@@ -136,6 +147,7 @@ export function ShadersView({
     } catch (e) {
       notify(String(e));
     } finally {
+      setImporting(false);
       setBusy(false);
     }
   }
@@ -182,7 +194,7 @@ export function ShadersView({
               role="switch"
               aria-checked={on}
               aria-label={`${on ? "Turn off" : "Turn on"} ${title}`}
-              disabled={!canEdit}
+              disabled={!canEdit || busy}
               title={on ? "Turn off" : brief("Turn on — replaces the current shader")}
               onClick={() => choose(on ? null : p.file)}
             >
@@ -192,15 +204,22 @@ export function ShadersView({
           {mode === "view" && (
             <button
               className="linklike danger-link"
-              onClick={() =>
-                confirm(p.path, async () => {
-                  if (!(await okToChangeShared([p.path], `Removing ${packName(p.file)}`))) {
-                    return `Kept ${packName(p.file)}`;
-                  }
-                  await api.trashItem(p.path);
-                  return `Moved ${packName(p.file)} to Trash`;
-                })
-              }
+              disabled={busy}
+              onClick={async () => {
+                if (busy) return;
+                setBusy(true);
+                try {
+                  await confirm(p.path, async () => {
+                    if (!(await okToChangeShared([p.path], `Removing ${packName(p.file)}`))) {
+                      return `Kept ${packName(p.file)}`;
+                    }
+                    await api.trashItem(p.path);
+                    return `Moved ${packName(p.file)} to Trash`;
+                  });
+                } finally {
+                  setBusy(false);
+                }
+              }}
             >
               {armed === p.path ? "sure?" : "remove"}
             </button>
@@ -228,7 +247,7 @@ export function ShadersView({
                 Open Folder
               </button>
             )}
-            <button className="btn primary" onClick={add}>
+            <button className="btn primary" disabled={busy} onClick={add}>
               + Add Packs
             </button>
           </div>
@@ -268,7 +287,7 @@ export function ShadersView({
               className="options-toolbar import-row"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (link.trim()) importLinks();
+                if (!busy && link.trim()) importLinks();
               }}
             >
               <input
@@ -283,7 +302,7 @@ export function ShadersView({
               </button>
             </form>
           )}
-          {busy && <ProgressBar p={progress} fallback="Looking up links…" />}
+          {importing && <ProgressBar p={progress} fallback="Looking up links…" />}
           {report && (
             <p className="hint wide">
               Skipped: {report.skipped.join(" · ")}{" "}
@@ -310,7 +329,7 @@ export function ShadersView({
               {active && !activePack && (
                 <p className="hint">
                   The settings turn on {active}, which isn't in the folder.{" "}
-                  <button className="linklike" onClick={() => choose(null)}>
+                  <button className="linklike" disabled={busy} onClick={() => choose(null)}>
                     Turn it off
                   </button>
                 </p>
@@ -345,7 +364,7 @@ export function ShadersView({
             (mode === "view" ? (
               <div className="empty">
                 No shader packs here yet.{" "}
-                <button className="linklike" onClick={add}>
+                <button className="linklike" disabled={busy} onClick={add}>
                   Add some
                 </button>
                 .

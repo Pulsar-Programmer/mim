@@ -148,6 +148,7 @@ export function PacksView({
   }
 
   async function importLinks() {
+    if (busy) return;
     if (!importTo) return;
     setBusy(true);
     setReport(null);
@@ -309,7 +310,7 @@ export function PacksView({
               className="options-toolbar import-row"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (link.trim()) importLinks();
+                if (!busy && link.trim()) importLinks();
               }}
             >
               <input

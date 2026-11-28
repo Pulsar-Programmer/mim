@@ -13,8 +13,14 @@ export function useProgress(active: boolean) {
   const [p, setP] = useState<ProgressMsg | null>(null);
   useEffect(() => {
     if (!active) return setP(null);
-    const off = listen<ProgressMsg>("progress", (e) => setP(e.payload));
-    return () => void off.then((f) => f());
+    let live = true;
+    const off = listen<ProgressMsg>("progress", (e) => {
+      if (live) setP(e.payload);
+    });
+    return () => {
+      live = false;
+      void off.then((f) => f());
+    };
   }, [active]);
   return p;
 }
@@ -22,7 +28,7 @@ export function useProgress(active: boolean) {
 /** A bar that fills as work lands; stripes while the total isn't known. */
 export function ProgressBar({ p, fallback }: { p: ProgressMsg | null; fallback: string }) {
   const known = !!p && p.total > 0;
-  const pct = known ? Math.round((p.done / p.total) * 100) : 0;
+  const pct = known ? Math.min(100, Math.max(0, Math.round((p.done / p.total) * 100))) : 0;
   return (
     <div className="progress" role="progressbar" aria-valuenow={known ? pct : undefined}>
       <div className={`progress-track ${known ? "" : "busy"}`}>

@@ -109,6 +109,7 @@ export function ModsView({
   }
 
   async function fromModrinth(kind: "import" | "update") {
+    if (busy) return;
     const target = importTo;
     setBusy(kind);
     setReport(null);
@@ -181,7 +182,7 @@ export function ModsView({
               className="options-toolbar import-row"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (link.trim()) fromModrinth("import");
+                if (!busy && link.trim()) fromModrinth("import");
               }}
             >
               <input

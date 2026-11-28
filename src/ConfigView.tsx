@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ConfigFile,
@@ -134,6 +134,12 @@ export function ConfigView({
   const [mods = []] = useCached<Mod[]>(`mods:${scope}`, () => api.listMods(scope), notify);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState<ConfigFile | null>(null);
+  const editorStatus = useRef({ dirty: false, pending: false });
+  function canLeaveEditor() {
+    const { dirty, pending } = editorStatus.current;
+    return !pending && (!dirty || window.confirm("Discard unsaved config changes?"));
+  }
+
   // the Share dialog: a mod's files, with the ones to share ticked
   const [sharing, setSharing] = useState<{ mod?: Mod; files: ConfigFile[]; picked: string[] } | null>(
     null
@@ -142,7 +148,7 @@ export function ConfigView({
     setOpen(null);
     setSharing(null);
   }, [scope]);
-  const groupOf = (f: ConfigFile) => groups.find((g) => g.files.some((x) => x.path === f.path));
+  const groupOf = (f: ConfigFile) => allGroups.find((g) => g.files.some((x) => x.path === f.path));
   const shareFile = (f: ConfigFile) =>
     setSharing({ mod: groupOf(f)?.mod, files: groupOf(f)?.files ?? [f], picked: [f.rel] });
 
@@ -153,13 +159,11 @@ export function ConfigView({
   );
 
   // config/ grouped by the mod each top-level entry belongs to
-  const groups = useMemo(() => {
-    const q = query.toLowerCase();
+  const allGroups = useMemo(() => {
     const map = new Map<string, { mod?: Mod; label: string; files: ConfigFile[] }>();
     for (const f of ownFiles) {
       const top = f.rel.split("/")[0];
       const mod = modFor(top, mods);
-      if (q && !f.rel.toLowerCase().includes(q) && !mod?.name.toLowerCase().includes(q)) continue;
       const key = mod?.path ?? "";
       if (!map.has(key)) map.set(key, { mod, label: mod?.name ?? "Other configs", files: [] });
       map.get(key)!.files.push(f);
@@ -168,7 +172,12 @@ export function ConfigView({
     return [...map.values()].sort((a, b) =>
       !a.mod ? 1 : !b.mod ? -1 : a.label.localeCompare(b.label)
     );
-  }, [ownFiles, mods, query]);
+  }, [ownFiles, mods]);
+  const q = query.toLowerCase();
+  const groups = allGroups.map((g) => ({
+    ...g,
+    files: g.files.filter((f) => f.rel.toLowerCase().includes(q) || g.mod?.name.toLowerCase().includes(q)),
+  })).filter((g) => g.files.length > 0);
 
   const loose = (isStandard ? [] : overview?.loose ?? []).filter(
     (l) => !query || l.name.toLowerCase().includes(query.toLowerCase())
@@ -203,7 +212,9 @@ export function ConfigView({
         <code>journeymap/</code>; those are listed at the bottom.
       </p>
 
-      <PlacePicker places={places} value={section.key} onChange={setPicked} />
+      <PlacePicker places={places} value={section.key} onChange={(key) => {
+        if (key !== section.key && canLeaveEditor()) setPicked(key);
+      }} />
 
       <div className="config-layout">
         <section className="config-list">
@@ -259,7 +270,7 @@ export function ConfigView({
                     <li key={f.path} className="cfg-row">
                       <button
                         className={`cfg-file ${open?.path === f.path ? "active" : ""}`}
-                        onClick={() => setOpen(f)}
+                        onClick={() => { if (f.path !== open?.path && canLeaveEditor()) setOpen(f); }}
                         title={f.rel}
                       >
                         <span className="cfg-rel">{f.rel}</span>
@@ -326,6 +337,7 @@ export function ConfigView({
             <ConfigEditor
               key={open.path}
               file={open}
+              status={editorStatus}
               mod={modFor(open.rel.split("/")[0], mods)}
               notify={notify}
               onSaved={reload}
@@ -362,12 +374,14 @@ function ConfigEditor({
   notify,
   onSaved,
   onShare,
+  status,
 }: {
   file: ConfigFile;
   mod?: Mod;
   notify: (m: string) => void;
   onSaved: () => void;
   onShare?: () => void;
+  status: { current: { dirty: boolean; pending: boolean } };
 }) {
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -394,6 +408,10 @@ function ConfigEditor({
   }, [file.path, editable]);
 
   const dirty = text !== null && draft !== text;
+  useLayoutEffect(() => {
+    status.current = { dirty, pending };
+    return () => { status.current = { dirty: false, pending: false }; };
+  }, [status, dirty, pending]);
   // .json that parsed when opened must still parse; some mods write comments
   // into .json (and json5/jsonc allow them), so those are left alone
   const jsonError = useMemo(
@@ -528,8 +546,10 @@ function ShareDialog({
   const [had, setHad] = useState<string[]>([]);
   const relsKey = rels.join("\n");
   useEffect(() => {
+    let current = true;
     setHad([]);
-    if (chosen) api.standardHas(chosen.name, rels.map((r) => `config/${r}`)).then(setHad).catch(() => {});
+    if (chosen) api.standardHas(chosen.name, rels.map((r) => `config/${r}`)).then((files) => { if (current) setHad(files); }).catch(() => {});
+    return () => { current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chosen?.name, relsKey]);
   const inWay = rels.filter((r) => had.includes(`config/${r}`));
@@ -673,7 +693,8 @@ function ShareDialog({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") commitName();
                   if (e.key === "Escape") {
-                    e.preventDefault(); // keep the dialog open
+                    e.preventDefault();
+                    e.stopPropagation();
                     setNaming(null);
                   }
                 }}

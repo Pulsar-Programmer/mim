@@ -2,6 +2,7 @@ import { useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, formatBytes, okToChangeShared, timeAgo, Installation, Standard, World, WorldDetails } from "./api";
 import { PlacePicker, scopeName, sharedPlaces } from "./Places";
+import { Drawer } from "./Modal";
 import { useCached, useConfirm } from "./hooks";
 
 const MODES = ["Survival", "Creative", "Adventure", "Spectator"];
@@ -97,7 +98,10 @@ export function SavesView({
 
       <div className="grid worlds">
         {shown.map((w) => (
-          <button className="card world-card" key={w.path} onClick={() => setOpen(w)}>
+          <button className="card world-card" key={w.path} onClick={(e) => {
+            e.currentTarget.focus();
+            setOpen(w);
+          }}>
             <div
               className="world-icon"
               style={w.icon ? { backgroundImage: `url(${w.icon})` } : undefined}
@@ -122,6 +126,7 @@ export function SavesView({
             </div>
           </button>
         ))}
+        {worlds.length > 0 && shown.length === 0 && <div className="empty">No worlds here.</div>}
         {worlds.length === 0 && <div className="empty">No worlds yet.</div>}
       </div>
 
@@ -153,20 +158,26 @@ function WorldDrawer({
 }) {
   const { armed, confirm } = useConfirm(notify, onDeleted);
 
+  const [busy, setBusy] = useState(false);
+
   async function backup() {
-    const day = new Date().toISOString().slice(0, 10);
-    const dest = await saveDialog({
-      title: `Back up ${w.name}`,
-      defaultPath: `${w.folder} ${day}.zip`,
-      filters: [{ name: "Zip", extensions: ["zip"] }],
-    });
-    if (!dest) return;
-    notify("Zipping…");
+    if (busy) return;
+    setBusy(true);
     try {
+      const day = new Date().toISOString().slice(0, 10);
+      const dest = await saveDialog({
+        title: `Back up ${w.name}`,
+        defaultPath: `${w.folder} ${day}.zip`,
+        filters: [{ name: "Zip", extensions: ["zip"] }],
+      });
+      if (!dest) return;
+      notify("Zipping…");
       await api.backupWorld(w.path, dest);
       notify(`Backed up ${w.name}`);
     } catch (e) {
       notify(String(e));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -178,118 +189,123 @@ function WorldDrawer({
   const biggest = details?.parts[0]?.size_bytes || 1;
 
   return (
-    <div className="viewer-backdrop drawer-backdrop" onClick={onClose}>
-      <aside className="drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-hero">
-          <div
-            className="world-icon big"
-            style={w.icon ? { backgroundImage: `url(${w.icon})` } : undefined}
-          >
-            {!w.icon && <span>{w.name[0]}</span>}
-          </div>
-          <div>
-            <h2 className="drawer-title">{w.name}</h2>
-            <code>{w.folder}</code>
-          </div>
-          <button className="linklike drawer-close" onClick={onClose}>
-            close
-          </button>
+    <Drawer className="" sidebarToggle={null} label={w.name} locked={busy} onClose={onClose}>
+      <div className="drawer-hero">
+        <div
+          className="world-icon big"
+          style={w.icon ? { backgroundImage: `url(${w.icon})` } : undefined}
+        >
+          {!w.icon && <span>{w.name[0]}</span>}
         </div>
+        <div>
+          <h2 className="drawer-title">{w.name}</h2>
+          <code>{w.folder}</code>
+        </div>
+        <button className="linklike drawer-close" disabled={busy} onClick={onClose}>
+          close
+        </button>
+      </div>
 
-        <dl className="facts">
-          <dt>Mode</dt>
-          <dd>
-            <span className={`chip mode-${modeLabel(w).toLowerCase()}`}>{modeLabel(w)}</span>
-            {w.cheats && <span className="chip">cheats on</span>}
-          </dd>
-          <dt>Version</dt>
-          <dd>{w.version ?? "unknown"}</dd>
-          <dt>Last played</dt>
-          <dd>
-            {w.last_played
-              ? new Date(w.last_played).toLocaleString(undefined, {
-                  dateStyle: "medium",
-                  timeStyle: "short",
-                })
-              : "never"}
-          </dd>
-          <dt>Seed</dt>
-          <dd>
-            {w.seed ? (
-              <button
-                className="seed"
-                title="Copy seed"
-                onClick={() =>
-                  navigator.clipboard.writeText(w.seed!).then(() => notify("Seed copied"))
-                }
-              >
-                {w.seed}
-              </button>
-            ) : (
-              "unknown"
-            )}
-          </dd>
-          <dt>Lives in</dt>
-          <dd>{w.location === "Shared" ? "Shared saves (all linked installations)" : scopeName(w.location)}</dd>
-          <dt>Players</dt>
-          <dd>{details ? details.players : "…"}</dd>
-          <dt>Size</dt>
-          <dd>{formatBytes(w.size_bytes)}</dd>
-        </dl>
+      <dl className="facts">
+        <dt>Mode</dt>
+        <dd>
+          <span className={`chip mode-${modeLabel(w).toLowerCase()}`}>{modeLabel(w)}</span>
+          {w.cheats && <span className="chip">cheats on</span>}
+        </dd>
+        <dt>Version</dt>
+        <dd>{w.version ?? "unknown"}</dd>
+        <dt>Last played</dt>
+        <dd>
+          {w.last_played
+            ? new Date(w.last_played).toLocaleString(undefined, {
+                dateStyle: "medium",
+                timeStyle: "short",
+              })
+            : "never"}
+        </dd>
+        <dt>Seed</dt>
+        <dd>
+          {w.seed ? (
+            <button
+              className="seed"
+              disabled={busy}
+              title="Copy seed"
+              onClick={() =>
+                navigator.clipboard.writeText(w.seed!).then(() => notify("Seed copied")).catch((e) => notify(String(e)))
+              }
+            >
+              {w.seed}
+            </button>
+          ) : (
+            "unknown"
+          )}
+        </dd>
+        <dt>Lives in</dt>
+        <dd>{w.location === "Shared" ? "Shared saves (all linked installations)" : scopeName(w.location)}</dd>
+        <dt>Players</dt>
+        <dd>{details ? details.players : "…"}</dd>
+        <dt>Size</dt>
+        <dd>{formatBytes(w.size_bytes)}</dd>
+      </dl>
 
-        <h3 className="drawer-h">What's inside</h3>
-        <ul className="parts">
-          {details?.parts.map((p) => (
-            <li key={p.name}>
-              <div className="part-row">
-                <span className="part-name">
-                  {p.name}
-                  {p.is_dir ? "/" : ""}
-                </span>
-                <span className="part-note">{PART_NOTES[p.name] ?? ""}</span>
-                <span className="pack-size">{formatBytes(p.size_bytes)}</span>
-              </div>
-              <div className="part-bar">
-                <span style={{ width: `${(p.size_bytes / biggest) * 100}%` }} />
-              </div>
-            </li>
-          ))}
-        </ul>
+      <h3 className="drawer-h">What's inside</h3>
+      <ul className="parts">
+        {details?.parts.map((p) => (
+          <li key={p.name}>
+            <div className="part-row">
+              <span className="part-name">
+                {p.name}
+                {p.is_dir ? "/" : ""}
+              </span>
+              <span className="part-note">{PART_NOTES[p.name] ?? ""}</span>
+              <span className="pack-size">{formatBytes(p.size_bytes)}</span>
+            </div>
+            <div className="part-bar">
+              <span style={{ width: `${(p.size_bytes / biggest) * 100}%` }} />
+            </div>
+          </li>
+        ))}
+      </ul>
 
-        {details && details.datapacks.length > 0 && (
-          <>
-            <h3 className="drawer-h">Data packs</h3>
-            <ul className="pack-list">
-              {details.datapacks.map((d) => (
-                <li key={d}>
-                  <span className="pack-name">{d}</span>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
+      {details && details.datapacks.length > 0 && (
+        <>
+          <h3 className="drawer-h">Data packs</h3>
+          <ul className="pack-list">
+            {details.datapacks.map((d) => (
+              <li key={d}>
+                <span className="pack-name">{d}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
 
-        <div className="drawer-actions">
-          <button className="btn" onClick={() => api.revealPath(w.path, false)}>
-            Open in Finder
-          </button>
-          <button className="btn" onClick={backup}>
-            Back up as .zip…
-          </button>
-          <button
-            className="btn danger"
-            onClick={() =>
-              confirm("delete", async () => {
+      <div className="drawer-actions">
+        <button className="btn" disabled={busy} onClick={() => api.revealPath(w.path, false)}>
+          Open in Finder
+        </button>
+        <button className="btn" disabled={busy} onClick={backup}>
+          Back up as .zip…
+        </button>
+        <button
+          className="btn danger"
+          disabled={busy}
+          onClick={() =>
+            confirm("delete", async () => {
+              setBusy(true);
+              try {
                 if (!(await okToChangeShared([w.path], `Deleting ${w.name}`))) return `Kept ${w.name}`;
                 await api.trashItem(w.path);
                 return `Moved ${w.name} to Trash`;
-              })
-            }
-          >
-            {armed === "delete" ? "Sure?" : "Delete"}
-          </button>
-        </div>
-      </aside>
-    </div>
+              } finally {
+                setBusy(false);
+              }
+            })
+          }
+        >
+          {armed === "delete" ? "Sure?" : "Delete"}
+        </button>
+      </div>
+    </Drawer>
   );
 }

@@ -6,6 +6,7 @@ import { useCached, useConfirm } from "./hooks";
 
 // pings survive view switches; refresh re-pings
 const pings = new Map<string, Ping | "offline">();
+const pingRequests = new Map<string, symbol>();
 const noServers: Server[] = [];
 const bulkRemoveKey = "bulk-remove";
 let serverWrite: Promise<void> | null = null;
@@ -132,17 +133,26 @@ export function ServersView({
   function pingAll(force = false) {
     for (const s of list?.servers ?? []) {
       if (!force && pings.has(s.ip)) continue;
+      const request = Symbol();
+      pingRequests.set(s.ip, request);
       pings.delete(s.ip);
       api
         .pingServer(s.ip)
-        .then((p) => pings.set(s.ip, p))
-        .catch(() => pings.set(s.ip, "offline"))
+        .catch(() => "offline" as const)
+        .then((p) => {
+          if (pingRequests.get(s.ip) !== request) return;
+          pingRequests.delete(s.ip);
+          pings.set(s.ip, p);
+        })
         .finally(() => bump((n) => n + 1));
     }
     bump((n) => n + 1);
   }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => pingAll(), [list?.path, list?.servers.length]);
+  const addresses = list?.servers.map((s) => s.ip).join("\n");
+  useEffect(() => pingAll(), [list?.path, addresses]);
+
+  const cancelDrag = useRef<(() => void) | null>(null);
+  useEffect(() => () => cancelDrag.current?.(), []);
 
   function mutate(run: () => Promise<string>, recovery = false) {
     if (busy || needsRefresh || serverWrite || (list?.error && !recovery)) return;
@@ -284,7 +294,8 @@ export function ServersView({
     const text = pickedServers.map((s) => s.ip).join("\n");
     navigator.clipboard
       .writeText(text)
-      .then(() => notify(`Copied ${pickedServers.length} address${pickedServers.length === 1 ? "" : "es"}`));
+      .then(() => notify(`Copied ${pickedServers.length} address${pickedServers.length === 1 ? "" : "es"}`))
+      .catch((e) => notify(String(e)));
   }
 
   function startDrag(e: RPointerEvent<HTMLLIElement>, from: number) {
@@ -293,6 +304,7 @@ export function ServersView({
     const rows = Array.from(listEl.current?.children ?? []) as HTMLElement[];
     const scroller = listEl.current?.closest<HTMLElement>(".content");
     if (rows.length < 2 || !scroller) return;
+    cancelDrag.current?.();
     const boxes = rows.map((r) => r.getBoundingClientRect());
     const mids = boxes.map((b) => b.top + b.height / 2);
     const minDy = boxes[0].top - boxes[from].top;
@@ -320,6 +332,7 @@ export function ServersView({
       if (!frame && Math.abs(y - startY) > 4) frame = requestAnimationFrame(tick);
     };
     const finish = (commit: boolean) => {
+      cancelDrag.current = null;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onCancel);
@@ -331,6 +344,7 @@ export function ServersView({
     const onUp = () => finish(true);
     const onCancel = () => finish(false);
     const onKey = (ev: KeyboardEvent) => ev.key === "Escape" && finish(false);
+    cancelDrag.current = onCancel;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
@@ -499,7 +513,7 @@ export function ServersView({
                       <code
                         className="copyable"
                         title="Copy address"
-                        onClick={() => navigator.clipboard.writeText(s.ip).then(() => notify("Address copied"))}
+                        onClick={() => navigator.clipboard.writeText(s.ip).then(() => notify("Address copied")).catch((e) => notify(String(e)))}
                       >
                         {s.ip}
                       </code>

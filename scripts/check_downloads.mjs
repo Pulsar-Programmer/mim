@@ -1,4 +1,4 @@
-// node scripts/check_downloads.mjs: every site download must resolve to a real release file.
+// bun scripts/check_downloads.mjs: every site download must resolve to a real release file.
 import assert from "node:assert";
 import { FILES, downloadUrl, latestVersion } from "../web/lib/release.ts";
 

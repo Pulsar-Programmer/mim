@@ -1,9 +1,10 @@
-import { CSSProperties, MouseEvent, PointerEvent as RPointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { CSSProperties, KeyboardEvent as ReactKeyboardEvent, MouseEvent, PointerEvent as RPointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, formatBytes, Installation, okToChangeShared, Screenshot, Standard } from "./api";
 import { PlacePicker, scopeName, sharedPlaces } from "./Places";
 import { brief } from "./settings";
+import { Modal } from "./Modal";
 import { useCached, useConfirm } from "./hooks";
 
 // ---------------------------------------------------------------------------
@@ -234,6 +235,7 @@ export function ScreenshotsView({
       return;
     }
     anchor.current = path;
+    (e.currentTarget as HTMLButtonElement).focus();
     openAt(index);
   }
 
@@ -279,11 +281,17 @@ export function ScreenshotsView({
             <div className="hero-actions" onClick={(e) => e.stopPropagation()}>
               <button
                 className="glass primary"
-                onClick={() => openAt(Math.max(0, shown.indexOf(hero)), false, heroImg.current)}
+                onClick={(e) => {
+                  e.currentTarget.focus();
+                  openAt(Math.max(0, shown.indexOf(hero)), false, heroImg.current);
+                }}
               >
                 View
               </button>
-              <button className="glass" disabled={!shown.length} onClick={() => openAt(0, true)}>
+              <button className="glass" disabled={!shown.length} onClick={(e) => {
+                e.currentTarget.focus();
+                openAt(0, true);
+              }}>
                 ▶ Slideshow
               </button>
               {shots.length > 1 && (
@@ -355,7 +363,7 @@ export function ScreenshotsView({
           </h3>
           <div className={`justified ${selecting ? "selecting" : ""}`}>
             {items.map(({ shot, index }) => {
-              const ar = Math.min(Math.max(shot.width / shot.height, 0.5), 3);
+              const ar = Math.min(Math.max(Math.max(1, shot.width) / Math.max(1, shot.height), 0.5), 3);
               return (
                 <div
                   key={shot.path}
@@ -493,15 +501,17 @@ function Viewer(props: {
   const swipe = useRef({ dx: 0, at: 0 });
   const idleTimer = useRef<number>(undefined);
 
-  const fit = Math.min(box.w / shot.width, box.h / shot.height);
+  const width = Math.max(1, shot.width);
+  const height = Math.max(1, shot.height);
+  const fit = Math.min(box.w / width, box.h / height);
   const zoomPct = Math.round(fit * z.s * 100);
   const go = (i: number) => setIndex((i + shots.length) % shots.length);
 
   // clamp so the picture can't be dragged off-stage
   const clampZ = (s: number, x: number, y: number) => {
     s = Math.min(Math.max(s, 1), MAX_ZOOM);
-    const mx = Math.max(0, (shot.width * fit * s - box.w) / 2);
-    const my = Math.max(0, (shot.height * fit * s - box.h) / 2);
+    const mx = Math.max(0, (width * fit * s - box.w) / 2);
+    const my = Math.max(0, (height * fit * s - box.h) / 2);
     return { s, x: Math.min(Math.max(x, -mx), mx), y: Math.min(Math.max(y, -my), my) };
   };
   // zoom about a point given relative to the stage centre
@@ -552,41 +562,36 @@ function Viewer(props: {
     return () => el.removeEventListener("wheel", wheel);
   });
 
-  // keyboard
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === "c") return copy();
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const k = e.key.toLowerCase();
-      const act: Record<string, () => void> = {
-        escape: () => (z.s > 1 ? setZ({ s: 1, x: 0, y: 0 }) : onClose()),
-        arrowright: () => go(index + 1),
-        arrowleft: () => go(index - 1),
-        home: () => setIndex(0),
-        end: () => setIndex(shots.length - 1),
-        " ": () => setPlaying(!playing),
-        i: () => setInfo(!info),
-        f: () => props.toggleFav(shot.path),
-        c: copy,
-        r: () => api.revealPath(shot.path),
-        o: () => api.revealPath(shot.path, false),
-        "+": () => zoomAt(z.s * 1.5),
-        "=": () => zoomAt(z.s * 1.5),
-        "-": () => zoomAt(z.s / 1.5),
-        "0": () => setZ({ s: 1, x: 0, y: 0 }),
-        "1": toActual,
-        backspace: () => props.onTrash(shot.path),
-        delete: () => props.onTrash(shot.path),
-      };
-      if (act[k]) {
-        e.preventDefault();
-        act[k]();
-        wake();
-      }
+  function key(e: ReactKeyboardEvent<HTMLDialogElement>) {
+    if (e.metaKey && e.key === "c") return copy();
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === " " && e.target instanceof HTMLButtonElement) return;
+    const act: Record<string, () => void> = {
+      arrowright: () => go(index + 1),
+      arrowleft: () => go(index - 1),
+      home: () => setIndex(0),
+      end: () => setIndex(shots.length - 1),
+      " ": () => setPlaying(!playing),
+      i: () => setInfo(!info),
+      f: () => props.toggleFav(shot.path),
+      c: copy,
+      r: () => api.revealPath(shot.path),
+      o: () => api.revealPath(shot.path, false),
+      "+": () => zoomAt(z.s * 1.5),
+      "=": () => zoomAt(z.s * 1.5),
+      "-": () => zoomAt(z.s / 1.5),
+      "0": () => setZ({ s: 1, x: 0, y: 0 }),
+      "1": toActual,
+      backspace: () => props.onTrash(shot.path),
+      delete: () => props.onTrash(shot.path),
     };
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  });
+    if (act[k]) {
+      e.preventDefault();
+      act[k]();
+      wake();
+    }
+  }
 
   // slideshow
   useEffect(() => {
@@ -676,152 +681,164 @@ function Viewer(props: {
   const kbClass = playing ? `kb kb-${index % 4}` : "";
 
   return (
-    <div
-      className={`viewer-shell ${idle && !info ? "idle" : ""} ${info ? "with-info" : ""}`}
-      onMouseMove={wake}
-      role="dialog"
-      aria-label="Screenshot viewer"
+    <Modal
+      className="viewer-backdrop drawer-backdrop"
+      label="Screenshot viewer"
+      focusSelf
+      onClose={onClose}
+      onEscape={() => (z.s > 1 ? setZ({ s: 1, x: 0, y: 0 }) : onClose())}
+      onKeyDown={key}
     >
-      <div className="vs-ambient" style={{ backgroundImage: `url("${thumb(shot.path)}")` }} key={shot.path} />
-
-      <header className="vs-top" data-tauri-drag-region>
-        <span className="vs-count" data-tauri-drag-region>
-          {index + 1} <span>/ {shots.length}</span>
-        </span>
-        <span className="vs-title" data-tauri-drag-region>
-          {fmt(shot.taken, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
-          {shot.location !== "Shared" && <span className="vs-loc">{scopeName(shot.location)}</span>}
-        </span>
-        <div className="vs-tools">
-          <button className="vs-btn wide" onClick={toActual} title="Toggle actual size (1)">
-            {zoomPct}%
-          </button>
-          <button className={`vs-btn ${playing ? "on" : ""}`} onClick={() => setPlaying(!playing)} title="Slideshow (space)">
-            {playing ? "❚❚" : "▶"}
-          </button>
-          <button className={`vs-btn ${fav ? "on fav" : ""}`} onClick={() => props.toggleFav(shot.path)} title="Favorite (F)">
-            ★
-          </button>
-          <button className="vs-btn" onClick={copy} title="Copy image (C)">
-            ⧉
-          </button>
-          <button className={`vs-btn ${info ? "on" : ""}`} onClick={() => setInfo(!info)} title="Info (I)">
-            i
-          </button>
-          <button className="vs-btn" onClick={onClose} title="Close (esc)">
-            ✕
-          </button>
-        </div>
-      </header>
-
       <div
-        ref={stage}
-        className={`vs-stage ${z.s > 1 ? "zoomed" : ""}`}
-        {...pointer}
+        className={`viewer-shell ${idle && !info && !trashArmed ? "idle" : ""} ${info ? "with-info" : ""}`}
+        onMouseMove={wake}
       >
-        <div className={`vs-frame ${kbClass}`} key={shot.path + playing}>
-          <img
-            className="vs-img"
-            src={full(shot.path)}
-            alt={shot.name}
-            draggable={false}
-            style={{
-              width: shot.width * fit,
-              height: shot.height * fit,
-              transform: `translate(${z.x}px, ${z.y}px) scale(${z.s})`,
-              backgroundImage: `url("${thumb(shot.path)}")`,
-              imageRendering: fit * z.s > 1.2 ? "pixelated" : "auto",
-              viewTransitionName: "shot",
-            }}
-          />
-        </div>
-        {shots.length > 1 && (
-          <>
-            <button className="vs-nav prev" onClick={() => go(index - 1)} aria-label="Previous">
-              ‹
+        <div className="vs-ambient" style={{ backgroundImage: `url("${thumb(shot.path)}")` }} key={shot.path} />
+
+        <header className="vs-top" data-tauri-drag-region>
+          <span className="vs-count" data-tauri-drag-region>
+            {index + 1} <span>/ {shots.length}</span>
+          </span>
+          <span className="vs-title" data-tauri-drag-region>
+            {fmt(shot.taken, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
+            {shot.location !== "Shared" && <span className="vs-loc">{scopeName(shot.location)}</span>}
+          </span>
+          <div className="vs-tools">
+            {trashArmed && (
+              <button className="btn danger armed" onClick={() => props.onTrash(shot.path)}>
+                Confirm trash
+              </button>
+            )}
+            <button className="vs-btn wide" onClick={toActual} title="Toggle actual size (1)">
+              {zoomPct}%
             </button>
-            <button className="vs-nav next" onClick={() => go(index + 1)} aria-label="Next">
-              ›
+            <button className={`vs-btn ${playing ? "on" : ""}`} onClick={() => setPlaying(!playing)} title="Slideshow (space)">
+              {playing ? "❚❚" : "▶"}
             </button>
-          </>
-        )}
-      </div>
+            <button className={`vs-btn ${fav ? "on fav" : ""}`} onClick={() => props.toggleFav(shot.path)} title="Favorite (F)">
+              ★
+            </button>
+            <button className="vs-btn" onClick={copy} title="Copy image (C)">
+              ⧉
+            </button>
+            <button className={`vs-btn ${info ? "on" : ""}`} onClick={() => setInfo(!info)} title="Info (I)">
+              i
+            </button>
+            <button className="vs-btn" onClick={onClose} title="Close (esc)">
+              ✕
+            </button>
+          </div>
+        </header>
 
-      {playing && <div className="vs-progress" key={index} style={{ animationDuration: `${SLIDE_MS}ms` }} />}
-
-      <div className="vs-strip" ref={strip}>
-        {shots.map((s, i) => (
-          <button
-            key={s.path}
-            className={`strip-item ${i === index ? "active" : ""}`}
-            style={{ aspectRatio: `${Math.min(Math.max(s.width / s.height, 0.5), 3)}` }}
-            onClick={() => setIndex(i)}
-            aria-label={s.name}
-          >
-            <img src={thumb(s.path)} loading="lazy" alt="" />
-            {favs.has(s.path) && <span className="strip-fav">★</span>}
-          </button>
-        ))}
-      </div>
-
-      {info && (
-        <aside className="vs-info">
-          <div className="eyebrow">{fmt(shot.taken, { weekday: "long" })}</div>
-          <h2>{fmt(shot.taken, { month: "long", day: "numeric", year: "numeric" })}</h2>
-          <div className="vs-time">{fmt(shot.taken, { hour: "numeric", minute: "2-digit", second: "2-digit" })}</div>
-
-          <dl>
-            <dt>Size</dt>
-            <dd>
-              {shot.width} × {shot.height} <span>{ratio(shot.width, shot.height)}</span>
-            </dd>
-            <dt>File</dt>
-            <dd>
-              {formatBytes(shot.size_bytes)} <span>PNG</span>
-            </dd>
-            <dt>From</dt>
-            <dd>{shot.location === "Shared" ? "Shared folder" : scopeName(shot.location)}</dd>
-            <dt>Name</dt>
-            <dd className="mono" title={shot.path}>
-              {shot.name}
-            </dd>
-          </dl>
-
-          {colors.length > 0 && (
+        <div
+          ref={stage}
+          className={`vs-stage ${z.s > 1 ? "zoomed" : ""}`}
+          {...pointer}
+        >
+          <div className={`vs-frame ${kbClass}`} key={shot.path + playing}>
+            <img
+              className="vs-img"
+              src={full(shot.path)}
+              alt={shot.name}
+              draggable={false}
+              style={{
+                width: width * fit,
+                height: height * fit,
+                transform: `translate(${z.x}px, ${z.y}px) scale(${z.s})`,
+                backgroundImage: `url("${thumb(shot.path)}")`,
+                imageRendering: fit * z.s > 1.2 ? "pixelated" : "auto",
+                viewTransitionName: "shot",
+              }}
+            />
+          </div>
+          {shots.length > 1 && (
             <>
-              <div className="vs-label">Palette</div>
-              <div className="swatches">
-                {colors.map((c) => (
-                  <button key={c} style={{ background: c }} title={`Copy ${c}`} onClick={() => copyHex(c)}>
-                    <span>{c}</span>
-                  </button>
-                ))}
-              </div>
+              <button className="vs-nav prev" onClick={() => go(index - 1)} aria-label="Previous">
+                ‹
+              </button>
+              <button className="vs-nav next" onClick={() => go(index + 1)} aria-label="Next">
+                ›
+              </button>
             </>
           )}
+        </div>
 
-          <div className="vs-actions">
-            <button className="btn" onClick={copy}>Copy image</button>
-            <button className="btn" onClick={() => api.revealPath(shot.path, false)}>Open in Preview</button>
-            <button className="btn" onClick={() => api.revealPath(shot.path)}>Show in Finder</button>
-            <button className={`btn danger ${trashArmed ? "armed" : ""}`} onClick={() => props.onTrash(shot.path)}>
-              {trashArmed ? "Click again to trash" : "Move to Trash"}
+        {playing && <div className="vs-progress" key={index} style={{ animationDuration: `${SLIDE_MS}ms` }} />}
+
+        <div className="vs-strip" ref={strip}>
+          {shots.map((s, i) => (
+            <button
+              key={s.path}
+              className={`strip-item ${i === index ? "active" : ""}`}
+              style={{ aspectRatio: `${Math.min(Math.max(s.width / s.height, 0.5), 3)}` }}
+              onClick={() => setIndex(i)}
+              aria-label={s.name}
+            >
+              <img src={thumb(s.path)} loading="lazy" alt="" />
+              {favs.has(s.path) && <span className="strip-fav">★</span>}
             </button>
-          </div>
+          ))}
+        </div>
 
-          <div className="vs-label">Keys</div>
-          <div className="keys">
-            {[
-              ["← →", "browse"], ["space", "slideshow"], ["1", "actual size"],
-              ["+ −", "zoom"], ["F", "favorite"], ["C", "copy"], ["⌫", "trash"], ["esc", "close"],
-            ].map(([k, v]) => (
-              <span key={k}>
-                <kbd>{k}</kbd> {v}
-              </span>
-            ))}
-          </div>
-        </aside>
-      )}
-    </div>
+        {info && (
+          <aside className="vs-info">
+            <div className="eyebrow">{fmt(shot.taken, { weekday: "long" })}</div>
+            <h2>{fmt(shot.taken, { month: "long", day: "numeric", year: "numeric" })}</h2>
+            <div className="vs-time">{fmt(shot.taken, { hour: "numeric", minute: "2-digit", second: "2-digit" })}</div>
+
+            <dl>
+              <dt>Size</dt>
+              <dd>
+                {shot.width} × {shot.height} <span>{ratio(width, height)}</span>
+              </dd>
+              <dt>File</dt>
+              <dd>
+                {formatBytes(shot.size_bytes)} <span>PNG</span>
+              </dd>
+              <dt>From</dt>
+              <dd>{shot.location === "Shared" ? "Shared folder" : scopeName(shot.location)}</dd>
+              <dt>Name</dt>
+              <dd className="mono" title={shot.path}>
+                {shot.name}
+              </dd>
+            </dl>
+
+            {colors.length > 0 && (
+              <>
+                <div className="vs-label">Palette</div>
+                <div className="swatches">
+                  {colors.map((c) => (
+                    <button key={c} style={{ background: c }} title={`Copy ${c}`} onClick={() => copyHex(c)}>
+                      <span>{c}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <div className="vs-actions">
+              <button className="btn" onClick={copy}>Copy image</button>
+              <button className="btn" onClick={() => api.revealPath(shot.path, false)}>Open in Preview</button>
+              <button className="btn" onClick={() => api.revealPath(shot.path)}>Show in Finder</button>
+              <button className={`btn danger ${trashArmed ? "armed" : ""}`} onClick={() => props.onTrash(shot.path)}>
+                {trashArmed ? "Click again to trash" : "Move to Trash"}
+              </button>
+            </div>
+
+            <div className="vs-label">Keys</div>
+            <div className="keys">
+              {[
+                ["← →", "browse"], ["space", "slideshow"], ["1", "actual size"],
+                ["+ −", "zoom"], ["F", "favorite"], ["C", "copy"], ["⌫", "trash"], ["esc", "close"],
+              ].map(([k, v]) => (
+                <span key={k}>
+                  <kbd>{k}</kbd> {v}
+                </span>
+              ))}
+            </div>
+          </aside>
+        )}
+      </div>
+    </Modal>
   );
 }

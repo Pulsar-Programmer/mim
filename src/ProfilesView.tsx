@@ -1,4 +1,4 @@
-import { CSSProperties, useEffect } from "react";
+import { CSSProperties, useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, Profile, ProfilesOverview, timeAgo } from "./api";
 import { useCached, useConfirm } from "./hooks";
@@ -69,6 +69,7 @@ export function ProfilesView({
     onChanged();
   };
   const { armed, confirm } = useConfirm(notify, refresh);
+  const [busy, setBusy] = useState(false);
   const locked = data?.launcher_running ?? false;
   const lockedTitle = locked ? "Quit the Minecraft Launcher first" : undefined;
 
@@ -79,12 +80,26 @@ export function ProfilesView({
   }, [reload]);
 
   async function run(f: () => Promise<string>) {
+    if (busy) return;
+    setBusy(true);
     try {
       notify(await f());
     } catch (e) {
       notify(String(e));
+    } finally {
+      refresh();
+      setBusy(false);
     }
-    refresh();
+  }
+
+  async function confirmMutation(key: string, mutate: () => Promise<string>) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await confirm(key, mutate);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function relink(p: Profile) {
@@ -130,7 +145,7 @@ export function ProfilesView({
           <div className="pf-art-wrap">
             <button
               className="pf-art"
-              disabled={locked}
+              disabled={locked || busy}
               title={lockedTitle ?? "Change image"}
               aria-label={`Change image for ${p.name}`}
               onClick={() => pickImage(p)}
@@ -141,7 +156,7 @@ export function ProfilesView({
             {custom && (
               <button
                 className="pf-art-clear"
-                disabled={locked}
+                disabled={locked || busy}
                 title={lockedTitle ?? "Remove image"}
                 aria-label={`Remove image from ${p.name}`}
                 onClick={() =>
@@ -185,7 +200,7 @@ export function ProfilesView({
           {p.outside && !p.missing && (
             <button
               className="pf-btn primary"
-              disabled={locked}
+              disabled={locked || busy}
               title={lockedTitle}
               onClick={() =>
                 run(async () => {
@@ -199,7 +214,7 @@ export function ProfilesView({
           )}
           <button
             className={`pf-btn${p.missing || (issue && p.shares_root) ? " primary" : ""}`}
-            disabled={locked}
+            disabled={locked || busy}
             title={lockedTitle}
             onClick={() => relink(p)}
           >
@@ -207,10 +222,10 @@ export function ProfilesView({
           </button>
           <button
             className={`pf-btn quiet${isArmed ? " armed" : ""}`}
-            disabled={locked}
+            disabled={locked || busy}
             title={lockedTitle}
             onClick={() =>
-              confirm(`archive:${p.id}`, async () => {
+              confirmMutation(`archive:${p.id}`, async () => {
                 await api.archiveProfile(p.id);
                 return `Archived ${p.name}`;
               })
@@ -304,7 +319,7 @@ export function ProfilesView({
                   <div className="pf-actions">
                     <button
                       className="pf-btn"
-                      disabled={locked}
+                      disabled={locked || busy}
                       title={lockedTitle}
                       onClick={() =>
                         run(async () => {
@@ -317,8 +332,9 @@ export function ProfilesView({
                     </button>
                     <button
                       className={`pf-btn danger${deleting ? " armed" : ""}`}
+                      disabled={busy}
                       onClick={() =>
-                        confirm(`delete:${a.id}`, async () => {
+                        confirmMutation(`delete:${a.id}`, async () => {
                           await api.deleteArchivedProfile(a.id);
                           return `Moved ${name} to Trash`;
                         })

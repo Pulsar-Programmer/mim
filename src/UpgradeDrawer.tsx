@@ -39,13 +39,21 @@ export function UpgradeDrawer({
   const progress = useProgress(!scan || busy);
 
   useEffect(() => {
+    let live = true;
+    setScan(null);
+    setFailed(null);
+    setPick(null);
+    setKeep(new Set());
+    setDone(null);
     api
       .scanUpgrade(inst.name)
       .then((s) => {
+        if (!live) return;
         setScan(s);
         setPick(bestTarget(s.targets)?.game ?? null);
       })
-      .catch((e) => setFailed(String(e)));
+      .catch((e) => { if (live) setFailed(String(e)); });
+    return () => { live = false; };
   }, [inst.name]);
 
   const target = scan?.targets.find((t) => t.game === pick);
@@ -169,7 +177,7 @@ export function UpgradeDrawer({
               <button
                 key={t.game}
                 className={`up-version ${t.game === pick ? "on" : ""}`}
-                disabled={!t.loader_ok}
+                disabled={!t.loader_ok || busy}
                 onClick={() => setPick(t.game)}
               >
                 <code>{t.game}</code>
