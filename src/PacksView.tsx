@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   api,
@@ -70,7 +70,7 @@ export function PacksView({
   const [list, reload] = useCached<PackList>(`packs:${scope}`, () => api.listPacks(scope), notify);
   // an options.txt can turn on packs from any folder its installations use
   const users = mode === "edit" ? (section.members ?? []).map((m) => m.name) : [];
-  const [userPacks = [], reloadUsers] = useCached<PackInfo[]>(
+  const [userPacks, reloadUsers] = useCached<PackInfo[]>(
     `pack-users:${users.join("\n")}`,
     async () => (await Promise.all(users.map((u) => api.listPacks(u)))).flatMap((l) => l.packs),
     notify
@@ -84,12 +84,15 @@ export function PacksView({
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<"name" | "newest" | "size">("name");
   const [link, setLink] = useState("");
+  const saveLock = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const canEdit = !!list && (!users.length || !!userPacks) && !saving;
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<ImportReport | null>(null);
   const progress = useProgress(busy);
 
   const byFile = useMemo(
-    () => new Map([...userPacks, ...(list?.packs ?? [])].map((p) => [p.file, p])),
+    () => new Map([...(userPacks ?? []), ...(list?.packs ?? [])].map((p) => [p.file, p])),
     [userPacks, list]
   );
   const packs = [...byFile.values()].sort((a, b) => a.file.toLowerCase().localeCompare(b.file.toLowerCase()));
@@ -105,16 +108,26 @@ export function PacksView({
   const off = matching.filter((p) => !enabled.includes(p.file));
 
   async function save(next: string[]) {
+    if (!canEdit || saveLock.current) return;
+    saveLock.current = true;
+    setSaving(true);
     try {
       await api.setPacks(scope, next);
-      refresh();
+      await reload();
+      reloadUsers();
+      reloadStandards();
     } catch (e) {
       notify(String(e));
+    } finally {
+      saveLock.current = false;
+      setSaving(false);
     }
   }
   const move = (i: number, by: number) => {
-    const next = [...enabled];
-    [next[i], next[i + by]] = [next[i + by], next[i]];
+    const next = [...(list?.enabled ?? [])];
+    const a = next.indexOf(enabled[i]);
+    const b = next.indexOf(enabled[i + by]);
+    [next[a], next[b]] = [next[b], next[a]];
     save(next);
   };
 
@@ -139,7 +152,7 @@ export function PacksView({
     setBusy(true);
     setReport(null);
     try {
-      const r = await api.importLinks(splitLinks(link), importTo);
+      const r = await api.importLinks(splitLinks(link), importTo, "resourcepack");
       notify(reportSummary(r));
       if (r.skipped.length) setReport(r);
       setLink("");
@@ -187,7 +200,7 @@ export function PacksView({
             <span className="pack-move">
               <button
                 className="linklike"
-                disabled={i === 0}
+                disabled={!canEdit || i === 0}
                 onClick={() => move(i, -1)}
                 title="Higher wins over the packs below"
               >
@@ -195,7 +208,7 @@ export function PacksView({
               </button>
               <button
                 className="linklike"
-                disabled={i === enabled.length - 1}
+                disabled={!canEdit || i === enabled.length - 1}
                 onClick={() => move(i, 1)}
                 title="Lower"
               >
@@ -208,9 +221,10 @@ export function PacksView({
             className={`switch ${on ? "on" : ""}`}
             role="switch"
             aria-checked={on}
+            disabled={!canEdit}
             title={on ? "Turn off" : brief("Turn on — goes on top")}
             onClick={() =>
-              save(on ? enabled.filter((f) => f !== p.file) : [p.file, ...enabled])
+              save(on ? (list?.enabled ?? []).filter((f) => f !== p.file) : [p.file, ...(list?.enabled ?? [])])
             }
           >
             <span />
@@ -331,7 +345,7 @@ export function PacksView({
                 <p className="hint">
                   options.txt also turns on {missing.join(", ")}, which{" "}
                   {missing.length === 1 ? "isn't" : "aren't"} in the folder.{" "}
-                  <button className="linklike" onClick={() => save(enabled)}>
+                  <button className="linklike" disabled={!canEdit} onClick={() => save(enabled)}>
                     Forget {missing.length === 1 ? "it" : "them"}
                   </button>
                 </p>

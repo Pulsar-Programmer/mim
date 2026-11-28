@@ -215,7 +215,7 @@ export interface WorldDetails {
 
 export interface OptionsSource {
   label: string;
-  kind: "base" | "standard" | "installation";
+  kind: "base" | "standard" | "installation" | "entry";
   path: string;
   exists: boolean;
   /** where it's linked from ("Shared", a standard, "elsewhere"); null: its own */
@@ -232,6 +232,7 @@ export interface Server {
   icon: string | null;
   accept_textures: number | null;
   hidden: boolean;
+  original_nbt?: string;
 }
 
 export interface ServerList {
@@ -241,7 +242,9 @@ export interface ServerList {
   exists: boolean;
   servers: Server[];
   backup: Server[];
+  backup_exists: boolean;
   archived: Server[];
+  error: string | null;
 }
 
 export interface Ping {
@@ -383,6 +386,7 @@ export interface UpgradeTarget {
 export interface UpgradeScan {
   game: string;
   loader: string;
+  revision: string;
   mods: UpgradeMod[];
   /** newer releases, newest first */
   targets: UpgradeTarget[];
@@ -409,7 +413,26 @@ interface MergeDraft {
   take?: string[];
   skip?: string[];
   lists?: [string, [0 | 1, number][]][];
-  seen?: [string, string];
+  seen: [string, string];
+}
+
+let fileOperations = 0;
+
+/** Keep a long-running flow alive when the user tries to navigate away. */
+export function beginFileOperation() {
+  fileOperations++;
+  return () => { fileOperations--; };
+}
+
+export const hasFileOperation = () => fileOperations > 0;
+
+async function fileOperation<T>(command: string, args: Record<string, unknown>): Promise<T> {
+  const end = beginFileOperation();
+  try {
+    return await invoke<T>(command, args);
+  } finally {
+    end();
+  }
 }
 
 export const api = {
@@ -449,6 +472,7 @@ export const api = {
     invoke<LinkState[]>("link_states", { name, installation, relPaths }),
   /** what the installations could share, each one's copy side by side */
   scanLinkables: (installations: string[]) => invoke<Linkable[]>("scan_linkables", { installations }),
+  linkTargetRevision: (name: string, dests: string[]) => invoke<string>("link_target_revision", { name, dests }),
   /** copies the kept version of a file into a standard (the old one there goes to the Trash) */
   adoptFile: (standard: string, source: string, dest: string) =>
     invoke<void>("adopt_file", { standard, source, dest }),
@@ -457,34 +481,18 @@ export const api = {
   listPacks: (installation: string | null) => invoke<PackList>("list_packs", { installation }),
   /** top (winning) pack first */
   setPacks: (installation: string | null, enabled: string[]) =>
-    invoke<void>("set_packs", { installation, enabled }),
+    fileOperation<void>("set_packs", { installation, enabled }),
   addPacks: (installation: string | null, files: string[]) =>
     invoke<number>("add_packs", { installation, files }),
   listConfig: (installation: string | null) => invoke<ConfigOverview>("list_config", { installation }),
   readConfig: (path: string) => invoke<string>("read_config", { path }),
-  writeConfig: (path: string, text: string) => invoke<void>("write_config", { path, text }),
+  writeConfig: (path: string, text: string, expected?: string) => fileOperation<void>("write_config", { path, text, expected }),
   /** Saves resolved files through any link; old versions go to the Trash.
    * Refused, before anything is written, if any file changed since its draft was made. */
-  writeMerged: async (...drafts: MergeDraft[]) => {
-    // ponytail: checked just before writing, not atomically with it
-    for (const d of drafts) {
-      if (!d.seen) continue;
-      const now = await Promise.all([d.path, d.otherPath].map((p) => invoke<string>("read_config", { path: p })));
-      if (now[0] !== d.seen[0] || now[1] !== d.seen[1])
-        throw new Error(`${d.path.split(/[\\/]/).pop()} changed since you resolved it — open Resolve again`);
-    }
-    for (const d of drafts)
-      await invoke<void>("write_merged", {
-        path: d.path,
-        text: d.text,
-        from: d.whole || d.take ? d.otherPath : null,
-        take: d.take ?? null,
-        skip: d.skip ?? null,
-        lists: d.lists ?? null,
-      });
-  },
+  writeMerged: (...drafts: MergeDraft[]) => drafts.length ? fileOperation<void>("write_merged", { drafts }) : Promise.resolve(),
   /** every place that could hold a copy of this file */
-  diffSources: (dest: string) => invoke<OptionsSource[]>("diff_sources", { dest }),
+  diffSources: (dest: string, standardEntry?: string) =>
+    invoke<OptionsSource[]>("diff_sources", { dest, standardEntry }),
   /** Moves config/ entries into a standard and links them back. Returns the ones the
    * standard already has; when non-empty and !replace, nothing changed. */
   shareConfig: (installation: string, standard: string, names: string[], replace: boolean) =>
@@ -521,11 +529,11 @@ export const api = {
   worldDetails: (path: string) => invoke<WorldDetails>("world_details", { path }),
   optionsSources: () => invoke<OptionsSource[]>("options_sources"),
   readOptions: (path: string) => invoke<OptionEntry[]>("read_options", { path }),
-  writeOptions: (path: string, entries: OptionEntry[]) =>
-    invoke<void>("write_options", { path, entries }),
+  writeOptions: (path: string, entries: OptionEntry[], expected?: OptionEntry[]) =>
+    fileOperation<void>("write_options", { path, entries, expected }),
   listServers: () => invoke<ServerList[]>("list_servers"),
-  writeServers: (installation: string | null, servers: Server[]) =>
-    invoke<void>("write_servers", { installation, servers }),
+  writeServers: (installation: string | null, servers: Server[], expected?: Server[]) =>
+    invoke<void>("write_servers", { installation, servers, expected }),
   setServerArchived: (installation: string | null, server: Server, archived: boolean) =>
     invoke<void>("set_server_archived", { installation, server, archived }),
   setServersArchived: (installation: string | null, servers: Server[], archived: boolean) =>
@@ -548,13 +556,13 @@ export const api = {
   resolveLink: (link: string) => invoke<LinkInfo>("resolve_link", { link }),
   /** mod, collection or modpack links, matched to the installation's version and loader */
   importLinks: (links: string[], installation: string, only: "resourcepack" | "shader" | null = null) =>
-    invoke<ImportReport>("import_links", { links, installation, only }),
-  updateMods: (installation: string) => invoke<ImportReport>("update_mods", { installation }),
+    fileOperation<ImportReport>("import_links", { links, installation, only }),
+  updateMods: (installation: string) => fileOperation<ImportReport>("update_mods", { installation }),
   /** which newer game versions every enabled mod has a build for */
-  scanUpgrade: (installation: string) => invoke<UpgradeScan>("scan_upgrade", { installation }),
+  scanUpgrade: (installation: string) => fileOperation<UpgradeScan>("scan_upgrade", { installation }),
   /** added: mods swapped for their new build · skipped: the `remove` ones, now in the Trash */
-  upgradeInstallation: (installation: string, game: string, remove: string[]) =>
-    invoke<ImportReport>("upgrade_installation", { installation, game, remove }),
+  upgradeInstallation: (installation: string, game: string, remove: string[], keep: string[], revision: string) =>
+    fileOperation<ImportReport>("upgrade_installation", { installation, game, remove, keep, revision }),
   listScreenshots: () => invoke<Screenshot[]>("list_screenshots"),
   listShaders: (installation: string | null) => invoke<ShaderList>("list_shaders", { installation }),
   setShader: (installation: string | null, file: string | null) =>

@@ -51,22 +51,19 @@ thread_local! {
 
 fn mc_dir() -> PathBuf {
     #[cfg(test)]
-    if let Some(dir) = TEST_MC_DIR.with(|d| d.borrow().clone()) {
-        return dir;
-    }
-    if let Some(dir) = std::env::var_os(MC_DIR_ENV) {
-        return PathBuf::from(dir);
-    }
-    if cfg!(test) {
-        panic!("tests must never touch the real Minecraft folder");
-    }
-    // where the official launcher keeps it on each OS
-    if cfg!(windows) {
-        dirs::config_dir().expect("no AppData").join(".minecraft") // %APPDATA%\.minecraft
-    } else if cfg!(target_os = "macos") {
-        dirs::data_dir().expect("no data dir").join("minecraft") // ~/Library/Application Support/minecraft
-    } else {
-        dirs::home_dir().expect("no home dir").join(".minecraft")
+    return TEST_MC_DIR.with(|d| d.borrow().clone()).expect("tests must set their own Minecraft folder");
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os(MC_DIR_ENV) {
+            return PathBuf::from(dir);
+        }
+        if cfg!(windows) {
+            dirs::config_dir().expect("no AppData").join(".minecraft")
+        } else if cfg!(target_os = "macos") {
+            dirs::data_dir().expect("no data dir").join("minecraft")
+        } else {
+            dirs::home_dir().expect("no home dir").join(".minecraft")
+        }
     }
 }
 
@@ -100,8 +97,7 @@ fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> 
     if symlink_dir(&src, dst).is_ok() {
         return Ok(());
     }
-    let ok = command("cmd").arg("/C").arg("mklink").arg("/J").arg(dst).arg(&resolved).status()?.success();
-    ok.then_some(()).ok_or_else(|| std::io::Error::other(format!("couldn't link {}", dst.display())))
+    junction::create(&resolved, dst)
 }
 
 /// Removes a symlink or junction itself, never what it points at. (Windows
@@ -144,6 +140,100 @@ fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> bool {
     moves.iter().rev().fold(true, |ok, (from, to)| fs::rename(to, from).is_ok() && ok)
 }
 
+fn temporary_sibling(path: &Path) -> PathBuf {
+    path.with_file_name(format!(".mim-{}", uuid::Uuid::new_v4()))
+}
+
+/// Publishes new contents without truncating the live directory entry.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = temporary_sibling(path);
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Ok(meta) = fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if meta.is_symlink() {
+        remove_link(path)
+    } else if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Roll back a multi-entry directory update if a rename fails.
+fn publish_entries(staged: &[(Option<PathBuf>, PathBuf)]) -> CmdResult<()> {
+    let mut moves = vec![];
+    let mut backups = vec![];
+    let result = (|| -> std::io::Result<()> {
+        for (incoming, dest) in staged {
+            match dest.symlink_metadata() {
+                Ok(meta) => {
+                    let dir = temporary_sibling(dest);
+                    fs::create_dir(&dir)?;
+                    let saved = dir.join(dest.file_name().ok_or_else(|| std::io::Error::other("missing filename"))?);
+                    backups.push((dir, saved.clone(), meta.is_symlink()));
+                    fs::rename(dest, &saved)?;
+                    moves.push((dest.clone(), saved));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if let Some(incoming) = incoming {
+                fs::rename(incoming, dest)?;
+                moves.push((incoming.clone(), dest.clone()));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let restored = undo_moves(&moves);
+        for (dir, _, _) in &backups {
+            let _ = fs::remove_dir(dir);
+        }
+        for (incoming, _) in staged {
+            if let Some(path) = incoming {
+                let _ = remove_entry(path);
+            }
+        }
+        return Err(if restored { err(e) } else { format!("{e}. Some originals remain in recovery folders beside the affected files.") });
+    }
+    for (dir, saved, is_link) in backups {
+        if is_link {
+            remove_link(&saved).map_err(|e| format!("Changes saved. Couldn't remove the previous link at {}: {e}", saved.display()))?;
+        } else {
+            trash::delete(&saved).map_err(|e| format!("Changes saved. The previous copy is at {}: {e}", saved.display()))?;
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
+fn stage_entry(dest: &Path, build: impl FnOnce(&Path) -> std::io::Result<()>) -> CmdResult<PathBuf> {
+    let parent = dest.parent().ok_or("missing parent folder")?;
+    fs::create_dir_all(parent).map_err(err)?;
+    let staged = temporary_sibling(dest);
+    if let Err(e) = build(&staged) {
+        let _ = remove_entry(&staged);
+        return Err(err(e));
+    }
+    Ok(staged)
+}
+
 fn installations_dir() -> PathBuf {
     mc_dir().join("installations")
 }
@@ -152,12 +242,14 @@ fn installations_dir() -> PathBuf {
 fn game_dir(installation: Option<&str>) -> CmdResult<PathBuf> {
     match installation {
         None => Ok(mc_dir()),
-        Some(n) if n.is_empty() || n.starts_with('.') || n.contains('/') => {
+        Some(n) if !valid_name(n) => {
             Err("invalid installation name".into())
         }
         Some(n) => {
             let d = installations_dir().join(n);
-            if d.is_dir() {
+            if d.is_dir() && fs::canonicalize(&d).is_ok_and(|p| {
+                fs::canonicalize(mc_dir()).is_ok_and(|root| p.starts_with(root.join("installations")))
+            }) {
                 Ok(d)
             } else {
                 Err(format!("no installation named \"{n}\""))
@@ -202,6 +294,12 @@ fn write_profiles(v: &Value) -> CmdResult<()> {
     write_profiles_in(&mc_dir(), v)
 }
 
+static PROFILE_WRITES: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+fn try_profile_write() -> CmdResult<impl std::ops::Deref<Target = ()>> {
+    PROFILE_WRITES.try_lock().map_err(|_| "Another launcher profile update is in progress".into())
+}
+
 fn now_iso() -> String {
     chrono::Utc::now()
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -212,22 +310,53 @@ fn now_iso() -> String {
 const SHARED_DIRS: [&str; 3] = ["resourcepacks", "saves", "screenshots"];
 
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy() == ".DS_Store" {
-                continue;
+    for (path, is_dir) in complete_tree(src)? {
+        if path != src && path.file_name().is_some_and(|n| n == ".DS_Store") {
+            continue;
+        }
+        let rel = path.strip_prefix(src).map_err(std::io::Error::other)?;
+        let target = if rel.as_os_str().is_empty() { dst.to_path_buf() } else { dst.join(rel) };
+        if is_dir {
+            fs::create_dir_all(&target)?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
             }
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+            fs::copy(&path, &target)?;
         }
-    } else {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(src, dst)?;
     }
     Ok(())
+}
+
+/// Follows readable links, but fails on cycles, unreadable entries, and special files.
+fn complete_tree(root: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
+    fn visit(
+        path: &Path,
+        dirs: &mut std::collections::HashSet<PathBuf>,
+        out: &mut Vec<(PathBuf, bool)>,
+    ) -> std::io::Result<()> {
+        let meta = fs::metadata(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        if meta.is_file() {
+            out.push((path.to_path_buf(), false));
+            return Ok(());
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::other(format!("Unsupported file: {}", path.display())));
+        }
+        let at = fs::canonicalize(path)?;
+        if !dirs.insert(at.clone()) {
+            return Err(std::io::Error::other(format!("Folder link cycle at {}", path.display())));
+        }
+        out.push((path.to_path_buf(), true));
+        for child in fs::read_dir(path)? {
+            visit(&child?.path(), dirs, out)?;
+        }
+        dirs.remove(&at);
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(root, &mut std::collections::HashSet::new(), &mut out)?;
+    Ok(out)
 }
 
 /// Total bytes under `p`. Symlinks aren't followed, so shared folders linked
@@ -401,9 +530,7 @@ fn list_installations() -> CmdResult<Vec<Installation>> {
             continue;
         }
 
-        let profile = profile_map.values().find(|p| {
-            p["gameDir"].as_str() == Some(path.to_string_lossy().as_ref())
-        });
+        let profile = find_install_profile(profile_map, &mc_dir(), &path);
 
         let version_id = profile
             .and_then(|p| p["lastVersionId"].as_str())
@@ -485,13 +612,7 @@ struct GameVersion {
 
 #[tauri::command]
 async fn list_game_versions() -> CmdResult<Vec<GameVersion>> {
-    let manifest: Value =
-        reqwest::get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")
-            .await
-            .map_err(err)?
-            .json()
-            .await
-            .map_err(err)?;
+    let manifest = send_json(http().get("https://launchermeta.mojang.com/mc/game/version_manifest_v2.json")).await?;
     let versions = manifest["versions"].as_array().ok_or("bad manifest")?;
     Ok(versions
         .iter()
@@ -520,7 +641,7 @@ async fn list_loader_versions(loader: String, game_version: String) -> CmdResult
         _ => {}
     }
     let url = format!("https://meta.fabricmc.net/v2/versions/loader/{game_version}");
-    let list: Value = reqwest::get(&url).await.map_err(err)?.json().await.map_err(err)?;
+    let list = send_json(http().get(&url)).await?;
     let arr = list.as_array().ok_or("no fabric loaders for this version")?;
     Ok(arr
         .iter()
@@ -588,7 +709,12 @@ fn forge_list(xml: &str, game: &str) -> Vec<String> {
 /// The newest Java the Minecraft launcher downloaded for itself, else `java` on PATH.
 fn find_java() -> Option<PathBuf> {
     let mut javas = vec![];
-    for root in [Some(mc_dir()), dirs::data_dir().map(|d| d.join("minecraft"))].into_iter().flatten() {
+    let roots = [
+        Some(mc_dir()),
+        (!cfg!(test) && std::env::var_os(MC_DIR_ENV).is_none())
+            .then(|| dirs::data_dir().map(|d| d.join("minecraft"))).flatten(),
+    ];
+    for root in roots.into_iter().flatten() {
         let mut files = vec![];
         walk_files(&root.join("runtime"), &mut files);
         javas.extend(files.into_iter().filter(|f| f.ends_with("bin/java") || f.ends_with("bin/java.exe")));
@@ -619,30 +745,57 @@ async fn install_forge(loader: &str, game: &str, ver: &str, p: &Progress) -> Cmd
         let full = format!("{game}-{ver}");
         ("Forge", format!("{FORGE_MAVEN}/{full}/forge-{full}-installer.jar"))
     };
-    let jar = std::env::temp_dir().join(format!("mim-{loader}-{game}-{ver}-installer.jar"));
+    let work = std::env::temp_dir().join(format!("mim-loader-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&work).map_err(err)?;
+    let jar = work.join("installer.jar");
+    let result = install_forge_jar(name, &url, ver, &jar, p).await;
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+async fn install_forge_jar(name: &str, url: &str, ver: &str, jar: &Path, p: &Progress) -> CmdResult<String> {
     p.say(format!("Downloading {name} {ver}"));
-    download(&url, None, &jar).await?;
-    let id = zip_read(&jar, &|n| n == "install_profile.json")
+    download(url, None, jar).await?;
+    let id = zip_read(jar, &|n| n == "install_profile.json")
         .first()
         .and_then(|(_, b)| serde_json::from_slice::<Value>(b).ok())
         .and_then(|v| v["version"].as_str().map(String::from))
+        .filter(|id| valid_name(id))
         .ok_or(format!("This {name} version is too old for MIM to install"))?;
     let mc = mc_dir();
     if !mc.join("versions").join(&id).join(format!("{id}.json")).exists() {
         let java = find_java().ok_or("Couldn't find Java — open the Minecraft launcher once so it downloads its own")?;
-        let before = read_profiles()?;
-        let (jar2, app) = (jar.clone(), p.app.clone());
-        let res = tauri::async_runtime::spawn_blocking(move || run_forge_installer(name, &java, &jar2, &mc, app))
+        let stores: Vec<_> = [CLASSIC_PROFILES, STORE_PROFILES].into_iter().map(|s| mc.join(s))
+            .filter(|path| path.is_file()).map(|path| Ok((read_profiles_file(&path)?, path)))
+            .collect::<CmdResult<_>>()?;
+        if stores.is_empty() {
+            return Err("Open the Minecraft Launcher once to initialize its profile file before installing Forge or NeoForge".into());
+        }
+        launcher_closed()?;
+        let (jar, app, name, game_dir) = (jar.to_path_buf(), p.app.clone(), name.to_string(), mc.clone());
+        let res = tauri::async_runtime::spawn_blocking(move || run_forge_installer(&name, &java, &jar, &game_dir, app))
             .await
             .map_err(err)?;
-        // the installer adds its own profile; MIM registers a named one instead
-        let mut after = read_profiles()?;
-        after["profiles"] = before["profiles"].clone();
-        write_profiles(&after)?;
+        // Both launcher variants may receive the installer's default profile.
+        for (before, path) in stores {
+            let mut after = read_profiles_file(&path)?;
+            let generated: Vec<String> = after["profiles"].as_object().into_iter().flatten()
+                .filter(|(k, profile)| profile["lastVersionId"].as_str() == Some(&id)
+                    && profile["gameDir"].is_null() && before["profiles"].get(k) != Some(profile))
+                .map(|(k, _)| k.clone()).collect();
+            if generated.is_empty() { continue; }
+            let map = after["profiles"].as_object_mut().ok_or("invalid launcher profile file")?;
+            for key in generated {
+                if let Some(profile) = before["profiles"].get(&key) {
+                    map.insert(key, profile.clone());
+                } else {
+                    map.remove(&key);
+                }
+            }
+            write_profiles_file(&mc, &path, &after)?;
+        }
         res?;
     }
-    let _ = fs::remove_file(&jar);
-    let _ = fs::remove_file(jar.with_extension("jar.log"));
     Ok(id)
 }
 
@@ -654,7 +807,7 @@ fn run_forge_installer(name: &str, java: &Path, jar: &Path, mc: &Path, app: Opti
         .arg(jar)
         .arg("--installClient")
         .arg(mc)
-        .current_dir(std::env::temp_dir())
+        .current_dir(jar.parent().unwrap_or_else(|| Path::new(".")))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -697,47 +850,32 @@ struct InstallSpec {
 
 #[tauri::command]
 async fn create_installation(app: tauri::AppHandle, spec: InstallSpec) -> CmdResult<()> {
+    let _guard = PROFILE_WRITES.lock().await;
     create_in(spec, &Progress::new(Some(app))).await
 }
 
 async fn create_in(spec: InstallSpec, p: &Progress) -> CmdResult<()> {
-    let name = spec.name.trim();
-    if name.is_empty() || name.starts_with('.') || name.contains('/') {
-        return Err("Invalid installation name".into());
-    }
+    launcher_closed()?;
+    let name = new_inst_name(&spec.name)?;
     let inst = installations_dir().join(name);
-    if inst.exists() {
+    if inst.symlink_metadata().is_ok() {
         return Err(format!("\"{name}\" already exists"));
     }
-    fs::create_dir_all(&inst).map_err(err)?;
-
-    let version_id = match install_loader(&spec.loader, &spec.game_version, spec.loader_version, p).await {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = fs::remove_dir(&inst); // still empty
-            return Err(e);
+    let mut destinations: Vec<PathBuf> = vec![];
+    for rel in spec.standards.iter().chain(&spec.copies) {
+        let dest = standard_dest(rel).filter(|_| valid_rel(rel)).ok_or("invalid standards path")?;
+        let path = PathBuf::from(if cfg!(windows) || cfg!(target_os = "macos") { dest.to_lowercase() } else { dest.into() });
+        if destinations.iter().any(|p| p.starts_with(&path) || path.starts_with(p)) {
+            return Err(format!("Only one Standard can supply {dest} or its parent folder"));
         }
-    };
-
-    // linked from the picked standards (the built-in Shared one covers saves & co.)
-    let pairs = spec
-        .standards
-        .iter()
-        .map(|r| entry_src(r))
-        .collect::<CmdResult<Vec<_>>>()?;
-    link_entries(&inst, &pairs, true)?;
-    for rel in &spec.copies {
-        let (src, dest) = entry_src(rel)?;
-        copy_recursive(&src, &inst.join(dest)).map_err(err)?;
+        destinations.push(path);
     }
-    for rel in &spec.standards {
-        match rel.split_once('/') {
-            Some((std_name, _)) if std_name != SHARED => add_link(&standard_dir(std_name)?, name)?,
-            _ => {}
-        }
-    }
+    let links = spec.standards.iter().map(|r| entry_src(r)).collect::<CmdResult<Vec<_>>>()?;
+    let copies = spec.copies.iter().map(|r| entry_src(r)).collect::<CmdResult<Vec<_>>>()?;
+    let stds = spec.standards.iter().filter_map(|r| r.split_once('/').map(|(s, _)| s))
+        .filter(|s| *s != SHARED).map(standard_dir).collect::<CmdResult<std::collections::BTreeSet<_>>>()?;
+    let version_id = install_loader(&spec.loader, &spec.game_version, spec.loader_version, p).await?;
 
-    // register with the official launcher
     let mut profiles = read_profiles()?;
     if !profiles["profiles"].is_object() {
         profiles["profiles"] = json!({});
@@ -753,7 +891,33 @@ async fn create_in(spec: InstallSpec, p: &Progress) -> CmdResult<()> {
         "name": name,
         "type": "custom"
     });
-    write_profiles(&profiles)
+    let staged = stage_entry(&inst, |dir| {
+        fs::create_dir(dir)?;
+        link_entries(dir, &links, true).map_err(std::io::Error::other)?;
+        for (src, dest) in &copies {
+            copy_recursive(src, &dir.join(dest))?;
+        }
+        Ok(())
+    })?;
+    if let Err(e) = fs::rename(&staged, &inst) {
+        let _ = remove_entry(&staged);
+        return Err(err(e));
+    }
+    let result = (|| {
+        for std in &stds {
+            add_link(std, name)?;
+        }
+        write_profiles(&profiles)
+    })();
+    if let Err(e) = result {
+        fs::rename(&inst, &staged).map_err(|rollback| format!("{e}. Couldn't roll back {}: {rollback}", inst.display()))?;
+        let _ = remove_entry(&staged);
+        for std in stds {
+            let _ = write_links(&std, &read_links(&std));
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Installs `loader` (latest stable unless `loader_version`) for `game` into the
@@ -786,7 +950,7 @@ async fn install_loader(loader: &str, game: &str, loader_version: Option<String>
             "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
             game, loader
         );
-        let profile: Value = reqwest::get(&url).await.map_err(err)?.json().await.map_err(err)?;
+        let profile = send_json(http().get(&url)).await?;
         let id = profile["id"].as_str().ok_or("bad fabric profile json")?.to_string();
         let vdir = mc_dir().join("versions").join(&id);
         fs::create_dir_all(&vdir).map_err(err)?;
@@ -804,32 +968,76 @@ async fn install_loader(loader: &str, game: &str, loader_version: Option<String>
 
 /// Moves everything in `own` into `shared`, then removes `own`. A name both
 /// have keeps both: the moved one becomes "name (tag)". Returns those names.
-fn merge_into(own: &Path, shared: &Path, tag: &str) -> CmdResult<Vec<String>> {
+fn merge_children(own: &Path, shared: &Path, tag: &str, moves: &mut Vec<(PathBuf, PathBuf)>) -> CmdResult<Vec<String>> {
     fs::create_dir_all(shared).map_err(err)?;
     let mut renamed = vec![];
-    for (name, p) in visible_children(own) {
-        let (stem, ext) = match name.rsplit_once('.') {
+    let mut children = fs::read_dir(own).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?;
+    children.sort_unstable_by_key(|e| e.file_name());
+    for child in children {
+        let p = child.path();
+        let name = child.file_name();
+        let name_text = name.to_string_lossy();
+        let (stem, ext) = match name_text.rsplit_once('.') {
             Some((s, e)) if p.is_file() && !s.is_empty() => (s.to_string(), format!(".{e}")),
-            _ => (name.clone(), String::new()),
+            _ => (name_text.into_owned(), String::new()),
         };
-        let mut dst = shared.join(&name);
+        let mut dst = shared.join(name);
         for k in 1.. {
-            if dst.symlink_metadata().is_err() {
-                break;
+            match dst.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(err(e)),
+                Ok(_) => {}
             }
             let n = if k == 1 { tag.to_string() } else { format!("{tag} {k}") };
             dst = shared.join(format!("{stem} ({n}){ext}"));
         }
-        if dst.file_name() != Some(name.as_ref()) {
+        if dst.file_name() != p.file_name() {
             renamed.push(dst.file_name().unwrap().to_string_lossy().into());
         }
         fs::rename(&p, &dst).map_err(err)?; // same disk, so a plain move
-    }
-    // only hidden leftovers like .DS_Store can remain
-    if fs::remove_dir(own).is_err() {
-        trash::delete(own).map_err(err)?;
+        moves.push((p, dst));
     }
     Ok(renamed)
+}
+
+#[cfg(test)]
+fn merge_into(own: &Path, shared: &Path, tag: &str) -> CmdResult<Vec<String>> {
+    let mut moves = vec![];
+    let result = merge_children(own, shared, tag, &mut moves).and_then(|renamed| {
+        fs::remove_dir(own).map_err(err)?;
+        Ok(renamed)
+    });
+    if result.is_err() { undo_moves(&moves); }
+    result
+}
+
+fn merge_and_link(inst: &Path, pairs: &[(PathBuf, String)], tag: &str) -> CmdResult<Vec<String>> {
+    let mut staged = vec![];
+    let mut moves = vec![];
+    let result = (|| -> CmdResult<Vec<String>> {
+        let mut renamed = vec![];
+        for (shared, name) in pairs {
+            let own = inst.join(name);
+            if links_to(&own, shared) { continue; }
+            let link = stage_entry(&own, |p| symlink(shared, p))?;
+            staged.push((Some(link), own.clone()));
+            if own.is_dir() {
+                renamed.extend(merge_children(&own, shared, tag, &mut moves)?);
+            }
+        }
+        publish_entries(&staged)?;
+        Ok(renamed)
+    })();
+    if result.is_err() {
+        // If publication completed and only Trash cleanup failed, the new links own the moved contents.
+        if !staged.iter().any(|(_, own)| own.is_symlink()) {
+            let _ = undo_moves(&moves);
+        }
+        for (link, _) in &staged {
+            let _ = remove_link(link.as_ref().unwrap());
+        }
+    }
+    result
 }
 
 /// Moves an installation's own folders (saves, journeymap, …) into the Shared
@@ -837,10 +1045,10 @@ fn merge_into(own: &Path, shared: &Path, tag: &str) -> CmdResult<Vec<String>> {
 #[tauri::command(async)]
 fn merge_shared(installation: String, folders: Vec<String>) -> CmdResult<Vec<String>> {
     let inst = game_dir(Some(&installation))?;
-    let mut renamed = vec![];
+    let mut pairs = vec![];
     for d in &folders {
         let (own, shared) = (inst.join(d), mc_dir().join(d));
-        if !shareable(d) || d == MERGED || (shared.exists() && !shared.is_dir()) {
+        if !valid_name(d) || !shareable(d) || d == MERGED || shared.is_symlink() || (shared.exists() && !shared.is_dir()) {
             return Err(format!("not a shared folder: {d}"));
         }
         if own.is_symlink() {
@@ -849,18 +1057,15 @@ fn merge_shared(installation: String, folders: Vec<String>) -> CmdResult<Vec<Str
             }
             return Err(format!("{d} is linked from somewhere else — unlink it first"));
         }
-        if own.is_dir() {
-            renamed.extend(merge_into(&own, &shared, &installation)?);
-        } else if own.exists() {
+        if own.exists() && !own.is_dir() {
             return Err(format!("{d} is a file, not a folder"));
         }
+        fs::create_dir_all(&shared).map_err(err)?;
+        if !pairs.iter().any(|(_, n)| n == d) {
+            pairs.push((shared, d.clone()));
+        }
     }
-    let pairs = folders
-        .iter()
-        .map(|d| entry_src(&format!("{SHARED}/{d}")))
-        .collect::<CmdResult<Vec<_>>>()?;
-    link_entries(&inst, &pairs, false)?;
-    Ok(renamed)
+    merge_and_link(&inst, &pairs, &installation)
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,12 +1206,22 @@ fn shared_entries() -> Vec<StandardEntry> {
 }
 
 fn valid_name(n: &str) -> bool {
-    !n.is_empty() && !n.starts_with('.') && !n.contains('/')
+    !n.is_empty()
+        && !n.starts_with('.')
+        && !n.contains(['/', '\\', '\0'])
+        && (!cfg!(windows)
+            || (!n.ends_with(['.', ' '])
+                && !n.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c))
+                && !matches!(n.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase().as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                    | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9")))
 }
 
 fn standard_dir(name: &str) -> CmdResult<PathBuf> {
     let d = standards_dir().join(name);
-    if valid_name(name) && d.is_dir() {
+    if valid_name(name) && d.is_dir() && fs::canonicalize(&d).is_ok_and(|p| {
+        fs::canonicalize(mc_dir()).is_ok_and(|root| p.starts_with(root.join("standards")))
+    }) {
         Ok(d)
     } else {
         Err(format!("no standard named \"{name}\""))
@@ -1187,17 +1402,13 @@ fn add_link(dir: &Path, inst: &str) -> CmdResult<()> {
 }
 
 fn points_into(p: &Path, dir: &Path) -> bool {
-    // junctions read back as verbatim \\?\C:\... paths
-    fs::read_link(p).is_ok_and(|t| {
-        let t = t.to_string_lossy();
-        Path::new(t.strip_prefix(r"\\?\").unwrap_or(&t)).starts_with(dir)
-    })
+    p.is_symlink() && fs::canonicalize(p).is_ok_and(|target| target.starts_with(canon(dir)))
 }
 
 /// `link` is a symlink that ends up at `src` (however the link was written,
 /// e.g. Essential's relative ones).
 fn links_to(link: &Path, src: &Path) -> bool {
-    link.is_symlink() && fs::canonicalize(link).ok() == fs::canonicalize(src).ok()
+    link.is_symlink() && fs::canonicalize(link).is_ok_and(|target| fs::canonicalize(src).is_ok_and(|s| target == s))
 }
 
 /// "PvP/1.21.10/config" -> "config", "PvP/options.txt" -> "options.txt"
@@ -1212,7 +1423,7 @@ fn standard_dest(rel: &str) -> Option<&str> {
 /// Where an entry lives and its name inside an installation.
 fn entry_src(rel: &str) -> CmdResult<(PathBuf, String)> {
     let dest = match standard_dest(rel) {
-        Some(d) if !rel.contains("..") && valid_dest(d) => d.to_string(),
+        Some(d) if valid_rel(rel) && valid_dest(d) => d.to_string(),
         _ => return Err("invalid standards path".into()),
     };
     if rel.split_once('/').map(|(s, _)| s) == Some(SHARED) {
@@ -1228,8 +1439,9 @@ fn entry_src(rel: &str) -> CmdResult<(PathBuf, String)> {
         }
         return Ok((src, dest));
     }
-    let src = standards_dir().join(rel);
-    if !src.exists() {
+    let (name, sub) = rel.split_once('/').ok_or("invalid standards path")?;
+    let src = standard_dir(name)?.join(sub);
+    if !src.exists() || inside_mc(&src.to_string_lossy()).is_err() {
         return Err(format!("standard not found: {rel}"));
     }
     Ok((src, dest))
@@ -1278,6 +1490,9 @@ fn link_entries(inst: &Path, pairs: &[(PathBuf, String)], replace: bool) -> CmdR
     let mut blocked = vec![];
     for (src, name) in pairs {
         let dest = inst.join(name);
+        if links_to(&dest, src) {
+            continue;
+        }
         if let Some(a) = linked_ancestor(inst, &dest) {
             // a folder on the way (like config/) is a link. One to the matching
             // folder here is how whole folders used to be linked: swap it for
@@ -1290,9 +1505,6 @@ fn link_entries(inst: &Path, pairs: &[(PathBuf, String)], replace: bool) -> CmdR
             todo.push((src, dest));
             continue;
         }
-        if links_to(&dest, src) {
-            continue; // already linked
-        }
         if dest.symlink_metadata().is_ok() {
             blocked.push(name.clone());
         }
@@ -1301,32 +1513,51 @@ fn link_entries(inst: &Path, pairs: &[(PathBuf, String)], replace: bool) -> CmdR
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
-    for (src, dest) in todo {
-        if let Some(a) = linked_ancestor(inst, &dest) {
-            remove_link(&a).map_err(err)?; // just a link, nothing lost
+    let mut staged = vec![];
+    let result = (|| -> CmdResult<()> {
+        for (src, dest) in todo {
+            while let Some(ancestor) = linked_ancestor(inst, &dest) {
+                expand_link(&ancestor).map_err(err)?;
+            }
+            let link = stage_entry(&dest, |p| symlink(src, p))?;
+            staged.push((Some(link), dest));
         }
-        fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
-        if dest.is_symlink() {
-            remove_link(&dest).map_err(err)?; // just a link, nothing lost
-        } else if dest.exists() {
-            trash::delete(&dest).map_err(err)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for (link, _) in staged {
+            let _ = remove_link(&link.unwrap());
         }
-        symlink(src, &dest).map_err(err)?;
+        return Err(e);
     }
+    publish_entries(&staged)?;
     Ok(blocked)
 }
 
 /// Removes links; with `keep`, each becomes a real copy of what it pointed at.
 /// The originals are never touched.
 fn detach(links: &[PathBuf], keep: bool) -> CmdResult<()> {
+    let mut staged: Vec<(Option<PathBuf>, PathBuf)> = vec![];
     for p in links {
-        let target = fs::canonicalize(p).map_err(err)?;
-        remove_link(p).map_err(err)?;
-        if keep {
-            copy_recursive(&target, p).map_err(err)?;
+        if staged.iter().any(|(_, dest)| dest == p) {
+            continue;
         }
+        let copy = if keep {
+            match stage_entry(p, |dest| copy_recursive(&fs::canonicalize(p)?, dest)) {
+                Ok(copy) => Some(copy),
+                Err(e) => {
+                    for (copy, _) in staged {
+                        let _ = remove_entry(&copy.unwrap());
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        staged.push((copy, p.clone()));
     }
-    Ok(())
+    publish_entries(&staged)
 }
 
 /// Returns the items in the way (see `link_entries`); when non-empty and
@@ -1413,22 +1644,8 @@ fn link_folder_in(inst: &Path, src: &Path, folder: &str, replace: bool) -> CmdRe
     if !way.is_empty() && !replace {
         return Ok(way);
     }
-    if dest.is_symlink() {
-        remove_link(&dest).map_err(err)?;
-    } else if dest.exists() {
-        let mut items = vec![];
-        items_under(&dest, &mut items);
-        if items.iter().all(|p| p.is_symlink()) {
-            for p in &items {
-                remove_link(p).map_err(err)?;
-            }
-            fs::remove_dir_all(&dest).map_err(err)?; // only empty folders are left
-        } else {
-            trash::delete(&dest).map_err(err)?;
-        }
-    }
-    fs::create_dir_all(dest.parent().unwrap()).map_err(err)?;
-    symlink(src, &dest).map_err(err)?;
+    let staged = stage_entry(&dest, |p| symlink(src, p))?;
+    publish_entries(&[(Some(staged), dest)])?;
     Ok(way)
 }
 
@@ -1436,7 +1653,22 @@ fn link_folder_in(inst: &Path, src: &Path, folder: &str, replace: bool) -> CmdRe
 #[tauri::command(async)]
 fn link_folder(name: String, installation: String, folder: String, rel_paths: Vec<String>, replace: bool) -> CmdResult<Vec<String>> {
     let src = folder_src(&name, &folder, &rel_paths)?;
-    let way = link_folder_in(&game_dir(Some(&installation))?, &src, &folder, replace)?;
+    let inst = game_dir(Some(&installation))?;
+    let dest = inst.join(&folder);
+    if replace && dest.is_dir() && !links_to(&dest, &src) {
+        let reviewed: std::collections::HashSet<_> = rel_paths.iter().filter_map(|r| standard_dest(r)).collect();
+        for (path, is_dir) in complete_tree(&dest).map_err(err)? {
+            if is_dir || path.file_name().is_some_and(|n| n == ".DS_Store") {
+                continue;
+            }
+            let rel = slash_path(path.strip_prefix(&inst).map_err(err)?);
+            let inner = path.strip_prefix(&dest).map_err(err)?;
+            if !reviewed.contains(rel.as_str()) && !links_to(&path, &src.join(inner)) {
+                return Err(format!("{rel} wasn't part of this comparison. Link the reviewed files individually."));
+            }
+        }
+    }
+    let way = link_folder_in(&inst, &src, &folder, replace)?;
     if (way.is_empty() || replace) && name != SHARED {
         add_link(&standard_dir(&name)?, &installation)?;
     }
@@ -1460,9 +1692,13 @@ fn unlink_standard(
         Some(rels) => {
             for r in rels {
                 let (src, dest) = entry_of(&name, r)?;
-                if let (LinkState { state: "linked", .. }, link) = link_state(&inst, &src, &dest) {
-                    if !links.contains(&link) {
-                        links.push(link);
+                let item = inst.join(&dest);
+                if link_state(&inst, &src, &dest).0.state == "linked" {
+                    while let Some(ancestor) = linked_ancestor(&inst, &item) {
+                        expand_link(&ancestor).map_err(err)?;
+                    }
+                    if !links.contains(&item) {
+                        links.push(item);
                     }
                 }
             }
@@ -1642,12 +1878,8 @@ fn add_linked(inst: &Path, std: &Path, names: &[String], replace: bool, merge: b
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
-    let mut pairs = vec![];
-    for n in dirs {
-        merge_into(&inst.join(&n), &std.join(&n), tag)?;
-        pairs.push((std.join(&n), n));
-    }
-    link_entries(inst, &pairs, false)?;
+    let pairs: Vec<_> = dirs.into_iter().map(|n| (std.join(&n), n)).collect();
+    merge_and_link(inst, &pairs, tag)?;
     Ok(blocked)
 }
 
@@ -1659,12 +1891,25 @@ fn add_copied(here: &Path, std: &Path, names: &[String], replace: bool) -> CmdRe
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
+    let mut staged = vec![];
     for n in names {
-        if std.join(n).symlink_metadata().is_ok() {
-            trash::delete(std.join(n)).map_err(err)?;
+        let dest = std.join(n);
+        let prepared = if linked_ancestor(std, &dest).is_none() {
+            stage_entry(&dest, |p| copy_recursive(&here.join(n), p))
+        } else {
+            Err(format!("{n} is inside a linked Standard folder"))
+        };
+        match prepared {
+            Ok(copy) => staged.push((Some(copy), dest)),
+            Err(e) => {
+                for (copy, _) in staged {
+                    let _ = remove_entry(&copy.unwrap());
+                }
+                return Err(e);
+            }
         }
-        copy_recursive(&here.join(n), &std.join(n)).map_err(err)?;
     }
+    publish_entries(&staged)?;
     Ok(blocked)
 }
 
@@ -1795,23 +2040,24 @@ fn copy_standard(name: String, installation: String, rel_paths: Vec<String>) -> 
 /// A link to `src` becomes a real copy; another link is swapped; the
 /// installation's own different copy goes to the Trash.
 fn copy_entry(inst: &Path, src: &Path, name: &str) -> CmdResult<()> {
-    let (state, link) = link_state(inst, src, name);
-    if state.state == "linked" {
-        return detach(&[link], true);
-    }
+    let (state, _) = link_state(inst, src, name);
     let dest = inst.join(name);
+    if state.state == "linked" {
+        while let Some(ancestor) = linked_ancestor(inst, &dest) {
+            expand_link(&ancestor).map_err(err)?;
+        }
+        return detach(&[dest], true);
+    }
     if linked_ancestor(inst, &dest).is_some() {
         return Err(format!("{name} is inside a linked folder — unlink that first"));
     }
-    if dest.is_symlink() {
-        remove_link(&dest).map_err(err)?;
-    } else if dest.exists() {
-        if dest.is_file() && src.is_file() && fs::read(&dest).ok() == fs::read(src).ok() {
+    if !dest.is_symlink() && dest.is_file() && src.is_file() {
+        if fs::read(&dest).map_err(err)? == fs::read(src).map_err(err)? {
             return Ok(());
         }
-        trash::delete(&dest).map_err(err)?;
     }
-    copy_recursive(src, &dest).map_err(err)
+    let staged = stage_entry(&dest, |p| copy_recursive(src, p))?;
+    publish_entries(&[(Some(staged), dest)])
 }
 
 fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResult<Vec<String>> {
@@ -1826,6 +2072,9 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
         if linked_ancestor(inst, &own).is_some() {
             return Err(format!("{n} is inside a linked folder — relink it under Standards first"));
         }
+        if linked_ancestor(std, &dst).is_some() {
+            return Err(format!("{n} is inside a linked Standard folder"));
+        }
         if own.is_symlink() && !links_to(&own, &dst) {
             return Err(format!("{n} is already linked from somewhere else"));
         }
@@ -1837,14 +2086,27 @@ fn share_in(inst: &Path, std: &Path, names: &[String], replace: bool) -> CmdResu
     if !blocked.is_empty() && !replace {
         return Ok(blocked);
     }
-    for (own, dst, _) in &pairs {
-        if dst.symlink_metadata().is_err() {
-            fs::create_dir_all(dst.parent().unwrap()).map_err(err)?;
-            fs::rename(own, dst).map_err(err)?; // same disk, so a plain move
+    let mut moves = vec![];
+    let result = (|| -> CmdResult<()> {
+        for (own, dst, _) in &pairs {
+            if dst.symlink_metadata().is_err() {
+                fs::create_dir_all(dst.parent().unwrap()).map_err(err)?;
+                fs::rename(own, dst).map_err(err)?;
+                moves.push((own.clone(), dst.clone()));
+            }
         }
+        let links: Vec<_> = pairs.into_iter().map(|(_, dst, name)| (dst, name)).collect();
+        link_entries(inst, &links, true)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        for (own, dst) in moves.iter().rev() {
+            if own.symlink_metadata().is_err() {
+                fs::rename(dst, own).map_err(|rollback| format!("{e}. Original remains at {}: {rollback}", dst.display()))?;
+            }
+        }
+        return Err(e);
     }
-    let pairs: Vec<_> = pairs.into_iter().map(|(_, dst, name)| (dst, name)).collect();
-    link_entries(inst, &pairs, true)?;
     Ok(blocked)
 }
 
@@ -1865,10 +2127,14 @@ fn delete_standard(name: String) -> CmdResult<()> {
         return Err("The Shared standard is the Minecraft folder itself".into());
     }
     let std = standard_dir(&name)?;
-    for inst in read_links(&std) {
-        // installations keep a copy of what they used
-        detach(&links_of(&installations_dir().join(inst), &name), true)?;
+    let mut links = vec![];
+    for inst in installation_names() {
+        links.extend(links_of(&installations_dir().join(inst), &name));
     }
+    for (_, arch) in visible_children(&mc_dir().join(".mim/archive")) {
+        links.extend(links_of(&arch.join("game"), &name));
+    }
+    detach(&links, true)?;
     trash::delete(std).map_err(err)
 }
 
@@ -1892,13 +2158,11 @@ fn rename_standard(name: String, new_name: String) -> CmdResult<()> {
     // resolved before the move: afterwards these links are broken
     let root = canon(&old);
     let mut links = vec![];
-    for i in installation_names() {
-        let inst = installations_dir().join(i);
-        let mut all: Vec<PathBuf> = visible_children(&inst).into_iter().map(|(_, p)| p).collect();
-        if !inst.join(MERGED).is_symlink() {
-            links_under(&inst.join(MERGED), &mut all);
-        }
-        links.extend(all.into_iter().filter(|p| p.is_symlink()).filter_map(|p| {
+    let installs = installation_names().into_iter().map(|i| installations_dir().join(i));
+    let archives = visible_children(&mc_dir().join(".mim/archive")).into_iter().map(|(_, arch)| arch.join("game"));
+    for inst in installs.chain(archives) {
+        let all = links_of(&inst, &name);
+        links.extend(all.into_iter().filter_map(|p| {
             let rel = fs::canonicalize(&p).ok()?.strip_prefix(&root).ok()?.to_path_buf();
             Some((p, rel))
         }));
@@ -2014,6 +2278,58 @@ fn scan_linkables(installations: Vec<String>) -> CmdResult<Vec<Linkable>> {
     Ok(scan_in(&insts, &mc_dir()))
 }
 
+/// A revision for the destination files and everyone currently linked to them.
+#[tauri::command(async)]
+fn link_target_revision(name: String, mut dests: Vec<String>) -> CmdResult<String> {
+    use sha2::{Digest, Sha256};
+    if !valid_name(&name) || name.eq_ignore_ascii_case(SHARED) || dests.iter().any(|d| !valid_dest(d)) {
+        return Err("invalid Standard destination".into());
+    }
+    let std = standards_dir().join(&name);
+    let mut digest = Sha256::new();
+    match std.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("missing".into()),
+        Err(e) => return Err(err(e)),
+        Ok(_) => { standard_dir(&name)?; }
+    }
+    digest.update(canon(&std).as_os_str().as_encoded_bytes());
+    dests.sort_unstable();
+    dests.dedup();
+    for dest in dests {
+        digest.update([0]);
+        digest.update(dest.as_bytes());
+        let path = std.join(&dest);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => digest.update(b"\0missing"),
+            Err(e) => return Err(err(e)),
+            Ok(meta) if meta.is_symlink() => {
+                digest.update(b"\0link");
+                digest.update(fs::read_link(&path).map_err(err)?.as_os_str().as_encoded_bytes());
+                if path.is_file() {
+                    digest.update(fs::read(&path).map_err(err)?);
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                digest.update(b"\0file");
+                digest.update(fs::read(&path).map_err(err)?);
+            }
+            Ok(_) => digest.update(b"\0folder"),
+        }
+    }
+    for i in installation_names() {
+        let inst = installations_dir().join(&i);
+        let mut links = links_of(&inst, &name);
+        links.sort_unstable();
+        for link in links {
+            digest.update([0]);
+            digest.update(link.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+            digest.update(canon(&link).as_os_str().as_encoded_bytes());
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 /// Copies `src` into the standard as `dest`. What the standard had there goes
 /// to the Trash, unless it's the same file or the same content.
 fn adopt_in(std: &Path, src: &Path, dest: &str) -> CmdResult<()> {
@@ -2021,16 +2337,18 @@ fn adopt_in(std: &Path, src: &Path, dest: &str) -> CmdResult<()> {
         return Err(format!("can't share {dest}"));
     }
     let target = std.join(dest);
+    if linked_ancestor(std, &target).is_some() {
+        return Err(format!("{dest} is inside a linked Standard folder"));
+    }
     if target.symlink_metadata().is_ok() {
-        if fs::canonicalize(&target).ok() == fs::canonicalize(src).ok()
-            || fs::read(&target).ok() == fs::read(src).ok()
+        if fs::canonicalize(src).is_ok_and(|s| fs::canonicalize(&target).is_ok_and(|t| s == t))
+            || (target.is_file() && fs::read(&target).map_err(err)? == fs::read(src).map_err(err)?)
         {
             return Ok(());
         }
-        trash::delete(&target).map_err(err)?;
     }
-    fs::create_dir_all(target.parent().unwrap()).map_err(err)?;
-    fs::copy(src, &target).map(|_| ()).map_err(err)
+    let staged = stage_entry(&target, |p| fs::copy(src, p).map(|_| ()))?;
+    publish_entries(&[(Some(staged), target)])
 }
 
 /// Writes a merged file into a standard as `dest`. What it had goes to the
@@ -2045,14 +2363,16 @@ fn adopt_text_in(std: &Path, dest: &str, text: &str) -> CmdResult<()> {
         return Err(format!("can't share {dest}"));
     }
     let target = std.join(dest);
+    if linked_ancestor(std, &target).is_some() {
+        return Err(format!("{dest} is inside a linked Standard folder"));
+    }
     if target.symlink_metadata().is_ok() {
         if fs::read(&target).ok().as_deref() == Some(text.as_bytes()) {
             return Ok(());
         }
-        trash::delete(&target).map_err(err)?;
     }
-    fs::create_dir_all(target.parent().unwrap()).map_err(err)?;
-    fs::write(target, text).map_err(err)
+    let staged = stage_entry(&target, |p| fs::write(p, text))?;
+    publish_entries(&[(Some(staged), target)])
 }
 
 /// Puts one installation's copy of a file (the one picked to keep) into a standard.
@@ -2088,27 +2408,43 @@ fn icon_png(image_path: &Path) -> CmdResult<Vec<u8>> {
 
 #[tauri::command(async)]
 fn set_custom_icon(name: String, image_path: String) -> CmdResult<String> {
-    let inst = installations_dir().join(&name);
-    if !inst.is_dir() {
-        return Err(format!("no installation named \"{name}\""));
-    }
+    let _guard = try_profile_write()?;
+    launcher_closed()?;
+    let inst = game_dir(Some(&name))?;
     let buf = icon_png(Path::new(&image_path))?;
-
     let mim = inst.join(".mim");
     fs::create_dir_all(&mim).map_err(err)?;
-    fs::write(mim.join("icon.png"), &buf).map_err(err)?;
+    let icon = mim.join("icon.png");
+    let before = match fs::read(&icon) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+    };
 
     // mirror into the launcher profile so the official launcher shows it too
     let data_url = data_url_from_png(&buf);
     let mut profiles = read_profiles()?;
+    let here = canon(&inst);
+    let mut changed = false;
     if let Some(map) = profiles["profiles"].as_object_mut() {
         for profile in map.values_mut() {
-            if profile["gameDir"].as_str() == Some(inst.to_string_lossy().as_ref()) {
+            if profile_dir(&mc_dir(), profile) == here {
                 profile["icon"] = json!(data_url);
+                changed = true;
             }
         }
     }
-    write_profiles(&profiles)?;
+    write_atomic(&icon, &buf).map_err(err)?;
+    if changed {
+        if let Err(e) = write_profiles(&profiles) {
+            let rolled_back = match before {
+                Some(bytes) => write_atomic(&icon, &bytes),
+                None => fs::remove_file(&icon),
+            };
+            rolled_back.map_err(|rollback| format!("{e}. Couldn't restore the previous icon: {rollback}"))?;
+            return Err(e);
+        }
+    }
     Ok(data_url)
 }
 
@@ -2220,27 +2556,23 @@ fn set_packs(installation: Option<String>, enabled: Vec<String>) -> CmdResult<()
 }
 
 fn set_packs_in(game: &Path, enabled: &[String]) -> CmdResult<()> {
-    let mut order: Vec<String> = pack_order(game).into_iter().filter(|e| !e.starts_with("file/")).collect();
+    let _guard = OPTIONS_WRITE.lock().map_err(err)?;
+    let opts = game.join("options.txt");
+    let mut entries = read_option_entries(&opts)?;
+    let mut order: Vec<String> = entries.iter().find(|(key, _)| key == "resourcePacks")
+        .map(|(_, value)| serde_json::from_str::<Vec<String>>(value).map_err(err))
+        .transpose()?.unwrap_or_default().into_iter().filter(|e| !e.starts_with("file/")).collect();
     if order.is_empty() {
         order.push("vanilla".into());
     }
     order.extend(enabled.iter().rev().map(|f| format!("file/{f}")));
-    let opts = game.join("options.txt");
-    let mut entries = parse_options(&fs::read_to_string(&opts).unwrap_or_default());
     let value = serde_json::to_string(&order).map_err(err)?;
     match entries.iter_mut().find(|(k, _)| k == "resourcePacks") {
         Some(e) => e.1 = value,
         None => entries.push(("resourcePacks".into(), value)),
     }
-    // a pack turned on here shouldn't stay in the "incompatible" list
-    if let Some(e) = entries.iter_mut().find(|(k, _)| k == "incompatibleResourcePacks") {
-        let rest: Vec<String> = serde_json::from_str::<Vec<String>>(&e.1)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|x| !order.contains(x))
-            .collect();
-        e.1 = serde_json::to_string(&rest).map_err(err)?;
-    }
+    // Minecraft uses incompatibleResourcePacks as approvals. Keep them when
+    // the player changes pack order or temporarily disables one.
     write_options_at(&opts, &entries)
 }
 
@@ -2321,12 +2653,31 @@ fn list_config(installation: Option<String>) -> CmdResult<ConfigOverview> {
 #[tauri::command(async)]
 fn read_config(path: String) -> CmdResult<String> {
     let p = inside_mc(&path)?;
-    if fs::metadata(&p).map_err(err)?.len() > 2 << 20 {
+    read_config_at(&p)
+}
+
+fn read_config_at(p: &Path) -> CmdResult<String> {
+    config_text(p, &read_config_bytes(p)?)
+}
+
+fn read_config_bytes(p: &Path) -> CmdResult<Vec<u8>> {
+    use std::io::Read;
+    const MAX: u64 = 2 << 20;
+    if !p.is_file() {
+        return Err("That path isn't a readable config file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(p).map_err(err)?.take(MAX + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64 > MAX {
         return Err("That file is too big to edit here — reveal it instead".into());
     }
-    if is_nbt(&p) {
+    Ok(bytes)
+}
+
+fn config_text(p: &Path, bytes: &[u8]) -> CmdResult<String> {
+    if is_nbt(p) {
         // read-only view, merged on the real tags (see write_merged)
-        if let Some(v) = nbt_bytes(&p).ok().and_then(|(_, buf)| nbt_view(&buf)) {
+        if let Some(v) = unpack_nbt(bytes).ok().and_then(|(_, buf)| nbt_view(&buf)) {
             let json = serde_json::to_string_pretty(&v).map_err(err)?;
             if json.len() > 8 << 20 {
                 return Err("That file is too big to compare here — reveal it instead".into());
@@ -2335,69 +2686,125 @@ fn read_config(path: String) -> CmdResult<String> {
         }
         // some mods keep plain text in a .dat: read on as text
     }
-    let text = fs::read_to_string(&p).map_err(|_| "That file isn't plain text")?;
+    let text = std::str::from_utf8(bytes).map_err(|_| "That file isn't plain text")?;
     if text.contains('\0') {
         return Err("That file isn't plain text".into());
     }
-    Ok(text)
+    Ok(text.into())
 }
 
 #[tauri::command(async)]
-fn write_config(path: String, text: String) -> CmdResult<()> {
+fn write_config(path: String, text: String, expected: Option<String>) -> CmdResult<()> {
+    let _guard = CONFIG_WRITES.lock().map_err(err)?;
     let p = inside_mc(&path)?;
     if !is_text_config(&p) || !p.is_file() {
         return Err("MIM only edits existing text config files".into());
     }
-    fs::write(&p, text).map_err(err)
+    if let Some(expected) = expected {
+        if read_config_at(&p)? != expected {
+            return Err("This file changed since you opened it — reopen it to edit".into());
+        }
+    }
+    write_atomic(&p, text.as_bytes()).map_err(err)
 }
 
-/// Saves a resolved file through any link, so everyone sharing it gets it.
-/// With `from`, that file's bytes replace it whole, or, given `take`/`skip`
-/// (flattened NBT paths like "Data.GameType"), just those tags are taken from
-/// it / removed: how binary NBT resolves. A copy of what it replaces goes to
-/// the Trash first.
-#[tauri::command(async)]
-fn write_merged(
+static CONFIG_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type NbtListPicks = Vec<(String, Vec<(u8, usize)>)>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeDraft {
     path: String,
     text: String,
-    from: Option<String>,
+    other_path: String,
+    whole: bool,
     take: Option<Vec<String>>,
     skip: Option<Vec<String>>,
-    lists: Option<Vec<(String, Vec<(u8, usize)>)>>,
-) -> CmdResult<()> {
-    let p = inside_mc(&path)?;
-    let tags = take.is_some() || lists.is_some();
-    let text = match from {
-        Some(f) if tags && is_nbt(&p) => match nbt_merge(
-            &p,
-            &inside_mc(&f)?,
-            &take.unwrap_or_default(),
-            &skip.unwrap_or_default(),
-            &lists.unwrap_or_default(),
+    lists: Option<NbtListPicks>,
+    seen: [String; 2],
+}
+
+struct PreparedMerge {
+    path: PathBuf,
+    original: Vec<u8>,
+    merged: Vec<u8>,
+}
+
+fn prepare_merge(draft: MergeDraft) -> CmdResult<PreparedMerge> {
+    let p = inside_mc(&draft.path)?;
+    let other = inside_mc(&draft.other_path)?;
+    if !p.is_file() || !other.is_file() {
+        return Err("MIM only edits existing config files".into());
+    }
+    let original = read_config_bytes(&p)?;
+    let donor = read_config_bytes(&other)?;
+    if config_text(&p, &original)? != draft.seen[0] || config_text(&other, &donor)? != draft.seen[1] {
+        return Err(format!("{} changed since you resolved it — open Resolve again", p.display()));
+    }
+    let plain = !original.contains(&0) && std::str::from_utf8(&original).is_ok();
+    let merged = if draft.whole {
+        donor
+    } else if is_nbt(&p) && (draft.take.is_some() || draft.lists.is_some()) {
+        match nbt_merge(
+            &original,
+            &donor,
+            &draft.take.unwrap_or_default(),
+            &draft.skip.unwrap_or_default(),
+            &draft.lists.unwrap_or_default(),
         ) {
             Ok(b) => b,
             // a .dat that's really text was merged as text in the dialog
-            Err(_) if is_text_config(&p) => text.into_bytes(),
+            Err(_) if plain => draft.text.into_bytes(),
             Err(e) => return Err(e),
-        },
-        Some(f) => fs::read(inside_mc(&f)?).map_err(err)?,
-        None if is_text_config(&p) => text.into_bytes(),
-        None => return Err("MIM only edits existing text config files".into()),
+        }
+    } else if plain {
+        draft.text.into_bytes()
+    } else {
+        return Err("MIM only edits existing text config files".into());
     };
-    if !p.is_file() {
-        return Err("MIM only edits existing config files".into());
+    Ok(PreparedMerge { path: p, original, merged })
+}
+
+/// Prepare every result from the original files before changing any of them.
+#[tauri::command(async)]
+fn write_merged(drafts: Vec<MergeDraft>) -> CmdResult<()> {
+    let _guard = CONFIG_WRITES.lock().map_err(err)?;
+    let _options = OPTIONS_WRITE.lock().map_err(err)?;
+    let _servers = SERVER_WRITE.lock().map_err(err)?;
+    let mut writes = drafts.into_iter().map(prepare_merge).collect::<CmdResult<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    if writes.iter().any(|entry| !seen.insert(&entry.path)) {
+        return Err("More than one draft edits the same linked file — reopen Resolve and keep one draft".into());
     }
-    if fs::read(&p).ok().as_deref() == Some(&text[..]) {
-        return Ok(());
+    writes.retain(|entry| entry.original != entry.merged);
+    for entry in &writes {
+        if read_config_bytes(&entry.path)? != entry.original {
+            return Err(format!("{} changed during save — open Resolve again", entry.path.display()));
+        }
+        let dir = std::env::temp_dir().join(format!("mim-before-merge-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).map_err(err)?;
+        let old = dir.join(entry.path.file_name().ok_or("bad path")?);
+        let saved = fs::write(&old, &entry.original).map_err(err).and_then(|_| trash::delete(&old).map_err(err));
+        let _ = fs::remove_dir_all(&dir);
+        saved?;
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(err)?.as_nanos();
-    let dir = std::env::temp_dir().join(format!("mim-before-merge-{stamp}"));
-    fs::create_dir_all(&dir).map_err(err)?;
-    let old = dir.join(p.file_name().ok_or("bad path")?);
-    let saved = fs::copy(&p, &old).map_err(err).and_then(|_| trash::delete(&old).map_err(err));
-    let _ = fs::remove_dir_all(&dir);
-    saved?;
-    fs::write(&p, text).map_err(err)
+    for (i, entry) in writes.iter().enumerate() {
+        let result = read_config_bytes(&entry.path).and_then(|current| {
+            if current != entry.original {
+                return Err(format!("{} changed during save — open Resolve again", entry.path.display()));
+            }
+            write_atomic(&entry.path, &entry.merged).map_err(err)
+        });
+        if let Err(e) = result {
+            let rollback_failed = writes[..i].iter().rev().fold(false, |failed, old| {
+                let restored = read_config_bytes(&old.path).is_ok_and(|data| data == old.merged)
+                    && write_atomic(&old.path, &old.original).is_ok();
+                !restored || failed
+            });
+            return Err(if rollback_failed { format!("{e}; some originals are in the Trash") } else { e });
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2406,26 +2813,40 @@ fn write_merged(
 
 #[tauri::command(async)]
 fn delete_installation(name: String, remove_profile: bool) -> CmdResult<()> {
-    let inst = installations_dir().join(&name);
-    if !inst.is_dir() {
-        return Err(format!("no installation named \"{name}\""));
+    let _guard = try_profile_write()?;
+    launcher_closed()?;
+    let inst = game_dir(Some(&name))?;
+    if inst.is_symlink() {
+        return Err("Unlink this installation folder before deleting it".into());
     }
-    trash::delete(&inst).map_err(err)?;
-    if remove_profile {
-        let mut profiles = read_profiles()?;
-        if let Some(map) = profiles["profiles"].as_object_mut() {
-            map.retain(|_, p| {
-                p["gameDir"].as_str() != Some(inst.to_string_lossy().as_ref())
-            });
-        }
-        write_profiles(&profiles)?;
+    if !remove_profile {
+        return trash::delete(&inst).map_err(err);
     }
+    let mut profiles = read_profiles()?;
+    let here = canon(&inst);
+    if let Some(map) = profiles["profiles"].as_object_mut() {
+        map.retain(|_, p| profile_dir(&mc_dir(), p) != here);
+    }
+    let recovery = temporary_sibling(&inst);
+    fs::create_dir(&recovery).map_err(err)?;
+    let staged = recovery.join(&name);
+    if let Err(e) = fs::rename(&inst, &staged) {
+        let _ = fs::remove_dir(&recovery);
+        return Err(err(e));
+    }
+    if let Err(e) = write_profiles(&profiles) {
+        fs::rename(&staged, &inst).map_err(|rollback| format!("{e}. The installation remains at {}: {rollback}", staged.display()))?;
+        let _ = fs::remove_dir(&recovery);
+        return Err(e);
+    }
+    trash::delete(&staged).map_err(|e| format!("The profile was removed. The installation remains at {}: {e}", staged.display()))?;
+    let _ = fs::remove_dir(&recovery);
     Ok(())
 }
 
 fn new_inst_name(n: &str) -> CmdResult<&str> {
     let n = n.trim();
-    if n.is_empty() || n.starts_with('.') || n.contains(['/', '\\']) || n == SHARED {
+    if !valid_name(n) || n.eq_ignore_ascii_case(SHARED) {
         return Err("That name can't be a folder name".into());
     }
     Ok(n)
@@ -2453,6 +2874,7 @@ fn copy_keep_links(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// a launcher profile of its own and the same standards.
 #[tauri::command(async)]
 fn duplicate_installation(name: String, new_name: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     let new = new_inst_name(&new_name)?;
     let old = game_dir(Some(&name))?;
@@ -2503,6 +2925,7 @@ fn duplicate_installation(name: String, new_name: String) -> CmdResult<()> {
 /// profile (name and game folder) and the standards linked into it.
 #[tauri::command(async)]
 fn rename_installation(name: String, new_name: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     let new = new_inst_name(&new_name)?;
     if new == name {
@@ -2564,8 +2987,8 @@ fn open_launcher() -> CmdResult<()> {
         c.args(["-a", "Minecraft"]);
         c
     } else if cfg!(windows) {
-        let legacy = PathBuf::from(r"C:\Program Files (x86)\Minecraft Launcher\MinecraftLauncher.exe");
-        if legacy.exists() {
+        let legacy = classic_launcher();
+        if legacy.is_file() && launcher_profiles_path(&mc_dir()).ends_with(CLASSIC_PROFILES) {
             command(legacy)
         } else {
             // the Microsoft Store launcher
@@ -2578,6 +3001,10 @@ fn open_launcher() -> CmdResult<()> {
     };
     cmd.spawn().map_err(|e| format!("Couldn't open the Minecraft Launcher: {e}"))?;
     Ok(())
+}
+
+fn classic_launcher() -> PathBuf {
+    PathBuf::from(r"C:\Program Files (x86)\Minecraft Launcher\MinecraftLauncher.exe")
 }
 
 #[derive(Serialize)]
@@ -2983,7 +3410,18 @@ fn nbt_show(t: u8, r: &mut &[u8], depth: u8) -> Option<Value> {
             let kind = ["B", "I", "L"][(t == 11) as usize + 2 * (t == 12) as usize];
             json!(format!("[{kind}; {}]", items.join(", ")))
         }
-        8 => json!(nbt_str(r)?),
+        8 => {
+            let text = nbt_str(r)?;
+            // Quote strings that could otherwise be mistaken for typed SNBT values.
+            let typed = text.strip_suffix(['b', 's', 'L']).is_some_and(|n| n.parse::<i64>().is_ok())
+                || text.strip_suffix(['f', 'd']).is_some_and(|n| n.parse::<f64>().is_ok())
+                || ["[B; ", "[I; ", "[L; "].iter().any(|prefix| text.starts_with(prefix));
+            if typed || text.starts_with('"') {
+                json!(serde_json::to_string(&text).ok()?)
+            } else {
+                json!(text)
+            }
+        }
         9 => {
             let item = be::<1>(r)?[0];
             let n = i32::from_be_bytes(be(r)?).max(0);
@@ -3092,14 +3530,18 @@ enum Packed {
 
 /// An NBT file's bytes, unpacked (and how they were packed). Capped, since a
 /// small gzipped file can unpack to far more.
+#[cfg(test)]
 fn nbt_bytes(p: &Path) -> CmdResult<(Packed, Vec<u8>)> {
+    unpack_nbt(&fs::read(p).map_err(err)?)
+}
+
+fn unpack_nbt(raw: &[u8]) -> CmdResult<(Packed, Vec<u8>)> {
     use std::io::Read;
     const MAX: u64 = 32 << 20;
-    let raw = fs::read(p).map_err(err)?;
-    let packed = match raw.as_slice() {
+    let packed = match raw {
         [0x1f, 0x8b, ..] => Packed::Gzip,
         [0x78, b, ..] if (0x7800u16 | *b as u16).is_multiple_of(31) => Packed::Zlib,
-        _ => return Ok((Packed::Plain, raw)),
+        _ => return Ok((Packed::Plain, raw.to_vec())),
     };
     let mut v = vec![];
     let n = match packed {
@@ -3162,20 +3604,19 @@ fn nbt_write(b: &mut Vec<u8>, t: &Tag) {
 
 type Entries = Vec<(Vec<u8>, Tag)>;
 
-/// The entry a flattened path ("Data.GameType") starts in, and the rest of the
-/// path. Keys can hold dots, so the longest key that fits wins.
+/// The first segment of a comparison path, with literal dots and backslashes
+/// escaped the same way as the JSON comparison in the frontend.
 fn nbt_find<'a>(v: &[(Vec<u8>, Tag)], path: &'a str) -> Option<(usize, Option<&'a str>)> {
     v.iter()
         .enumerate()
-        .filter_map(|(i, (k, _))| {
-            let k = mutf8(k);
+        .find_map(|(i, (k, _))| {
+            let name = mutf8(k);
+            let k = if name.is_empty() { "\\0".into() } else { name.replace('\\', "\\\\").replace('.', "\\.") };
             if path == k {
-                return Some((i, k.len(), None));
+                return Some((i, None));
             }
-            path.strip_prefix(&k[..])?.strip_prefix('.').map(|rest| (i, k.len(), Some(rest)))
+            path.strip_prefix(&k[..])?.strip_prefix('.').map(|rest| (i, Some(rest)))
         })
-        .max_by_key(|x| x.1)
-        .map(|(i, _, rest)| (i, rest))
 }
 
 /// Copies `other`'s tag at `path` into `base`, making compounds on the way.
@@ -3258,14 +3699,14 @@ fn nbt_drop(base: &mut Entries, path: &str) {
 /// `base`'s NBT with the `take` tags from `other` and without the `skip` ones,
 /// gzipped again if `base` was.
 fn nbt_merge(
-    base: &Path,
-    other: &Path,
+    base: &[u8],
+    other: &[u8],
     take: &[String],
     skip: &[String],
     lists: &[(String, Vec<(u8, usize)>)],
 ) -> CmdResult<Vec<u8>> {
-    let read = |p: &Path| -> CmdResult<(Packed, Vec<u8>, Tag)> {
-        let (gz, buf) = nbt_bytes(p)?;
+    let read = |bytes: &[u8]| -> CmdResult<(Packed, Vec<u8>, Tag)> {
+        let (gz, buf) = unpack_nbt(bytes)?;
         let bad = || "That file isn't readable NBT".to_string();
         let mut r = &buf[..];
         if be::<1>(&mut r).ok_or_else(bad)?[0] != 10 {
@@ -3474,11 +3915,20 @@ fn options_sources() -> Vec<OptionsSource> {
 
 /// Every place that could hold a copy of `dest`.
 #[tauri::command(async)]
-fn diff_sources(dest: String) -> CmdResult<Vec<OptionsSource>> {
+fn diff_sources(dest: String, standard_entry: Option<String>) -> CmdResult<Vec<OptionsSource>> {
     if !valid_dest(&dest) {
         return Err(format!("can't compare {dest}"));
     }
-    Ok(file_sources(&dest))
+    let mut sources = file_sources(&dest);
+    if let Some(rel) = standard_entry {
+        let (path, name) = entry_src(&rel)?;
+        if name != dest || !path.is_file() {
+            return Err("The selected Standard file couldn't be opened".into());
+        }
+        let label = rel.strip_suffix(&format!("/{dest}")).unwrap_or(&rel).to_string();
+        sources.insert(0, options_source(label, "entry", path));
+    }
+    Ok(sources)
 }
 
 fn file_sources(file: &str) -> Vec<OptionsSource> {
@@ -3529,8 +3979,25 @@ fn read_options(path: String) -> CmdResult<Vec<(String, String)>> {
 
 /// Rewrites options.txt, keeping the previous version as options.txt.bak.
 #[tauri::command(async)]
-fn write_options(path: String, entries: Vec<(String, String)>) -> CmdResult<()> {
-    write_options_at(&options_path(&path)?, &entries)
+fn write_options(path: String, entries: Vec<(String, String)>, expected: Option<Vec<(String, String)>>) -> CmdResult<()> {
+    let _guard = OPTIONS_WRITE.lock().map_err(err)?;
+    let p = options_path(&path)?;
+    if let Some(expected) = expected {
+        if read_option_entries(&p)? != expected {
+            return Err("Options changed since they were opened. Reload before saving.".into());
+        }
+    }
+    write_options_at(&p, &entries)
+}
+
+static OPTIONS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_option_entries(p: &Path) -> CmdResult<Vec<(String, String)>> {
+    match fs::read_to_string(p) {
+        Ok(text) => Ok(parse_options(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => Ok(vec![]),
+        Err(e) => Err(err(e)),
+    }
 }
 
 fn write_options_at(p: &Path, entries: &[(String, String)]) -> CmdResult<()> {
@@ -3542,9 +4009,10 @@ fn write_options_at(p: &Path, entries: &[(String, String)]) -> CmdResult<()> {
         text.push_str(&format!("{k}:{v}\n"));
     }
     if p.exists() {
-        fs::copy(&p, p.with_extension("txt.bak")).map_err(err)?;
+        write_atomic(&p.with_extension("txt.bak"), &fs::read(p).map_err(err)?).map_err(err)?;
     }
-    fs::write(&p, text).map_err(err)
+    let target = if p.is_symlink() { fs::canonicalize(p).map_err(err)? } else { p.to_path_buf() };
+    write_atomic(&target, text.as_bytes()).map_err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -3559,26 +4027,62 @@ struct Server {
     icon: Option<String>, // base64 PNG, no data: prefix
     accept_textures: Option<i64>,
     hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_nbt: Option<String>,
 }
 
-fn read_servers(p: &Path) -> Vec<Server> {
-    let Some(v) = fs::read(p).ok().and_then(|b| nbt_root(&b)) else {
-        return vec![];
-    };
-    v["servers"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|s| Server {
-                    name: s["name"].as_str().unwrap_or("Minecraft Server").into(),
-                    ip: s["ip"].as_str().unwrap_or("").into(),
-                    icon: s["icon"].as_str().map(String::from),
-                    accept_textures: s["acceptTextures"].as_i64(),
-                    hidden: s["hidden"].as_i64() == Some(1),
-                })
-                .collect()
+fn server_root(bytes: &[u8]) -> Option<(Vec<u8>, Entries)> {
+    let mut r = bytes;
+    if be::<1>(&mut r)? != [10] { return None; }
+    let n = u16::from_be_bytes(be(&mut r)?) as usize;
+    let name = take(&mut r, n)?.to_vec();
+    let Tag::Compound(tags) = nbt_tree(10, &mut r, 0)? else { return None };
+    r.is_empty().then_some((name, tags))
+}
+
+fn parse_servers(bytes: &[u8]) -> Option<Vec<Server>> {
+    let (_, tags) = server_root(bytes)?;
+    let (_, Tag::Raw(9, raw)) = tags.iter().find(|(key, _)| key == b"servers")? else { return None };
+    let (kind, items) = nbt_items(raw)?;
+    if kind != 10 && !(kind == 0 && items.is_empty()) { return None; }
+    items.into_iter().map(|mut item| {
+        let mut raw = item;
+        let Tag::Compound(mut extra) = nbt_tree(10, &mut raw, 0)? else { return None };
+        extra.retain(|(key, _)| !matches!(key.as_slice(), b"name" | b"ip" | b"icon" | b"acceptTextures" | b"hidden"));
+        let s = nbt_payload(10, &mut item, 0)?;
+        Some(Server {
+            name: s["name"].as_str()?.into(),
+            ip: s["ip"].as_str()?.into(),
+            icon: s["icon"].as_str().map(String::from),
+            accept_textures: s["acceptTextures"].as_i64(),
+            hidden: s["hidden"].as_i64() == Some(1),
+            original_nbt: (!extra.is_empty()).then(|| {
+                let mut metadata = vec![];
+                nbt_write(&mut metadata, &Tag::Compound(extra));
+                base64::engine::general_purpose::STANDARD.encode(metadata)
+            }),
         })
-        .unwrap_or_default()
+    }).collect()
+}
+
+fn server_bytes(p: &Path) -> CmdResult<Option<Vec<u8>>> {
+    match fs::read(p) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.is_symlink() => Ok(None),
+        Err(e) => Err(format!("Couldn't read {}: {e}", p.display())),
+    }
+}
+
+fn read_servers_checked(p: &Path) -> CmdResult<Vec<Server>> {
+    match server_bytes(p)? {
+        Some(bytes) => parse_servers(&bytes).ok_or_else(|| format!("{} is damaged", p.display())),
+        None => Ok(vec![]),
+    }
+}
+
+#[cfg(test)]
+fn read_servers(p: &Path) -> Vec<Server> {
+    read_servers_checked(p).unwrap()
 }
 
 /// Writes a string in Java's modified UTF-8 (see `mutf8`).
@@ -3604,7 +4108,12 @@ fn nbt_put_str(b: &mut Vec<u8>, s: &str) {
     b.extend(v);
 }
 
+#[cfg(test)]
 fn servers_nbt(servers: &[Server]) -> Vec<u8> {
+    servers_nbt_with_root(servers, None)
+}
+
+fn servers_nbt_with_root(servers: &[Server], root: Option<&[u8]>) -> Vec<u8> {
     let str_tag = |b: &mut Vec<u8>, k: &str, v: &str| {
         b.push(8);
         nbt_put_str(b, k);
@@ -3616,10 +4125,6 @@ fn servers_nbt(servers: &[Server]) -> Vec<u8> {
         b.push(v as u8);
     };
     let mut b = vec![10];
-    nbt_put_str(&mut b, "");
-    b.push(9);
-    nbt_put_str(&mut b, "servers");
-    b.push(10);
     b.extend((servers.len() as i32).to_be_bytes());
     for s in servers {
         str_tag(&mut b, "name", &s.name);
@@ -3633,10 +4138,27 @@ fn servers_nbt(servers: &[Server]) -> Vec<u8> {
         if s.hidden {
             byte_tag(&mut b, "hidden", 1);
         }
+        if let Some(original) = s.original_nbt.as_ref().and_then(|raw| {
+            base64::engine::general_purpose::STANDARD.decode(raw).ok()
+        }) {
+            let mut bytes = original.as_slice();
+            if let Some(Tag::Compound(mut tags)) = nbt_tree(10, &mut bytes, 0) {
+                tags.retain(|(key, _)| !matches!(key.as_slice(), b"name" | b"ip" | b"icon" | b"acceptTextures" | b"hidden"));
+                let mut extra = vec![];
+                nbt_write(&mut extra, &Tag::Compound(tags));
+                b.extend_from_slice(&extra[..extra.len() - 1]);
+            }
+        }
         b.push(0);
     }
-    b.push(0);
-    b
+    let (name, mut tags) = root.and_then(server_root).unwrap_or_default();
+    tags.retain(|(key, _)| key != b"servers");
+    tags.push((b"servers".to_vec(), Tag::Raw(9, b)));
+    let mut out = vec![10];
+    out.extend((name.len() as u16).to_be_bytes());
+    out.extend(name);
+    nbt_write(&mut out, &Tag::Compound(tags));
+    out
 }
 
 #[derive(Serialize)]
@@ -3647,7 +4169,9 @@ struct ServerList {
     exists: bool,
     servers: Vec<Server>,
     backup: Vec<Server>,
+    backup_exists: bool,
     archived: Vec<Server>,
+    error: Option<String>,
 }
 
 #[tauri::command(async)]
@@ -3665,11 +4189,16 @@ fn list_servers() -> Vec<ServerList> {
         .filter_map(|inst| {
             let dir = scope_dir(inst.as_deref()).ok()?;
             let p = dir.join("servers.dat");
+            let servers = read_servers_checked(&p);
+            let backup_path = dir.join("servers.dat_old");
+            let backup = read_servers_checked(&backup_path);
             Some(ServerList {
                 label: inst.as_deref().map_or("Main folder", |s| s.trim_start_matches("standards/")).into(),
                 exists: p.exists(),
-                servers: read_servers(&p),
-                backup: read_servers(&dir.join("servers.dat_old")),
+                error: servers.as_ref().err().cloned(),
+                servers: servers.unwrap_or_default(),
+                backup_exists: backup_path.exists() && backup.is_ok(),
+                backup: backup.unwrap_or_default(),
                 archived: read_archived(&dir).unwrap_or_default(),
                 path: p.to_string_lossy().into(),
                 installation: inst,
@@ -3680,14 +4209,21 @@ fn list_servers() -> Vec<ServerList> {
 
 /// Saves the list the way Minecraft does: current file becomes servers.dat_old.
 #[tauri::command(async)]
-fn write_servers(installation: Option<String>, servers: Vec<Server>) -> CmdResult<()> {
+fn write_servers(installation: Option<String>, servers: Vec<Server>, expected: Option<Vec<Server>>) -> CmdResult<()> {
     let dir = scope_dir(installation.as_deref())?;
-    let p = dir.join("servers.dat");
+    let _guard = SERVER_WRITE.lock().map_err(err)?;
+    if let Some(expected) = expected {
+        if read_servers_checked(&dir.join("servers.dat"))? != expected {
+            return Err("Servers changed since they were opened. Reload before saving.".into());
+        }
+    }
     if servers.iter().any(|s| s.ip.trim().is_empty()) {
         return Err("every server needs an address".into());
     }
     store_servers(&dir, &servers)
 }
+
+static SERVER_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn store_servers(dir: &Path, servers: &[Server]) -> CmdResult<()> {
     let p = dir.join("servers.dat");
@@ -3697,10 +4233,15 @@ fn store_servers(dir: &Path, servers: &[Server]) -> CmdResult<()> {
         v.sort();
         v
     };
-    if p.exists() && sorted(&read_servers(&p)) != sorted(servers) {
-        fs::copy(&p, dir.join("servers.dat_old")).map_err(err)?;
+    let current = server_bytes(&p)?;
+    let target = if p.is_symlink() { fs::canonicalize(&p).map_err(err)? } else { p.clone() };
+    if let Some(bytes) = &current {
+        let prior = parse_servers(bytes).ok_or("The server list is damaged. Restore a usable backup first.")?;
+        if sorted(&prior) != sorted(servers) {
+            write_atomic(&dir.join("servers.dat_old"), bytes).map_err(err)?;
+        }
     }
-    fs::write(&p, servers_nbt(servers)).map_err(err)
+    write_atomic(&target, &servers_nbt_with_root(servers, current.as_deref())).map_err(err)
 }
 
 /// Minecraft would drop unknown entries from servers.dat, so archived servers
@@ -3720,9 +4261,7 @@ fn read_archived(dir: &Path) -> CmdResult<Vec<Server>> {
 
 fn write_archived(dir: &Path, servers: &[Server]) -> CmdResult<()> {
     let p = archive_file(dir);
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(servers).map_err(err)?).map_err(err)?;
-    fs::rename(&tmp, &p).map_err(err)
+    write_atomic(&p, &serde_json::to_vec_pretty(servers).map_err(err)?).map_err(err)
 }
 
 fn take_server(list: &mut Vec<Server>, s: &Server) -> CmdResult<Server> {
@@ -3740,21 +4279,41 @@ fn set_servers_archived_in(dir: &Path, servers: &[Server], archived: bool) -> Cm
     if servers.is_empty() {
         return Ok(());
     }
-    let mut active = read_servers(&dir.join("servers.dat"));
+    let _guard = SERVER_WRITE.lock().map_err(err)?;
+    let mut active = read_servers_checked(&dir.join("servers.dat"))?;
     let mut stored = read_archived(dir)?;
     if archived {
+        let before = stored.clone();
         for server in servers {
             stored.push(take_server(&mut active, server)?);
         }
         write_archived(dir, &stored)?;
-        store_servers(dir, &active)
+        if let Err(e) = store_servers(dir, &active) {
+            return match write_archived(dir, &before) {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(format!("{e}. The archive still has a copy: {rollback}")),
+            };
+        }
     } else {
+        let cur = dir.join("servers.dat");
+        let current = server_bytes(&cur)?;
+        let target = if cur.is_symlink() { fs::canonicalize(&cur).map_err(err)? } else { cur };
         for server in servers {
             active.push(take_server(&mut stored, server)?);
         }
         store_servers(dir, &active)?;
-        write_archived(dir, &stored)
+        if let Err(e) = write_archived(dir, &stored) {
+            let rollback = match current {
+                Some(bytes) => write_atomic(&target, &bytes),
+                None => fs::remove_file(&target),
+            };
+            return match rollback {
+                Ok(()) => Err(e),
+                Err(rollback) => Err(format!("{e}. The restored entries remain in the active list: {rollback}")),
+            };
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3774,6 +4333,7 @@ fn set_servers_archived(installation: Option<String>, servers: Vec<Server>, arch
 
 #[tauri::command(async)]
 fn delete_archived_server(installation: Option<String>, server: Server) -> CmdResult<()> {
+    let _guard = SERVER_WRITE.lock().map_err(err)?;
     let dir = scope_dir(installation.as_deref())?;
     let mut stored = read_archived(&dir)?;
     take_server(&mut stored, &server)?;
@@ -3787,29 +4347,23 @@ fn restore_servers_backup(installation: Option<String>) -> CmdResult<()> {
 }
 
 fn restore_servers_in(dir: &Path) -> CmdResult<()> {
-    let (cur, old, tmp) = (
-        dir.join("servers.dat"),
-        dir.join("servers.dat_old"),
-        dir.join("servers.dat_mim_swap"),
-    );
-    if !old.exists() {
-        return Err("no backup to restore".into());
-    }
-    if cur.is_symlink() {
-        // swap the contents, so the installation stays linked to its standard
-        let real = fs::canonicalize(&cur).map_err(err)?;
-        let real_tmp = real.with_file_name("servers.dat_mim_swap");
-        fs::write(&tmp, fs::read(&real).map_err(err)?).map_err(err)?;
-        fs::write(&real_tmp, fs::read(&old).map_err(err)?).map_err(err)?;
-        fs::rename(&real_tmp, &real).map_err(err)?;
-        return fs::rename(&tmp, &old).map_err(err);
-    }
-    if cur.exists() {
-        fs::rename(&cur, &tmp).map_err(err)?;
-    }
-    fs::rename(&old, &cur).map_err(err)?;
-    if tmp.exists() {
-        fs::rename(&tmp, &old).map_err(err)?;
+    let _guard = SERVER_WRITE.lock().map_err(err)?;
+    let cur = dir.join("servers.dat");
+    let old = dir.join("servers.dat_old");
+    let backup = server_bytes(&old)?.ok_or("No backup to restore")?;
+    parse_servers(&backup).ok_or("The server backup is damaged")?;
+    let current = server_bytes(&cur)?;
+    let target = if cur.is_symlink() { fs::canonicalize(&cur).map_err(err)? } else { cur };
+    if let Some(bytes) = current.filter(|bytes| parse_servers(bytes).is_some()) {
+        write_atomic(&old, &bytes).map_err(err)?;
+        if let Err(e) = write_atomic(&target, &backup) {
+            return match write_atomic(&old, &backup) {
+                Ok(()) => Err(err(e)),
+                Err(rollback) => Err(format!("{e}. Couldn't restore the original backup: {rollback}")),
+            };
+        }
+    } else {
+        write_atomic(&target, &backup).map_err(err)?;
     }
     Ok(())
 }
@@ -4002,8 +4556,11 @@ fn backup_world(path: String, dest: String) -> CmdResult<()> {
 /// Zips `dir` into `dest`, with `dir`'s own folder at the top (like ditto --keepParent).
 /// Goes through a .part file, so a failure can't damage an older backup at `dest`.
 fn zip_dir(dir: &Path, dest: &Path) -> zip::result::ZipResult<()> {
-    let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    let part = dest.with_file_name(format!("{name}.part"));
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if fs::canonicalize(parent)?.starts_with(fs::canonicalize(dir)?) {
+        return Err(std::io::Error::other("Save the backup outside the world directory").into());
+    }
+    let part = temporary_sibling(dest);
     let done = write_zip(dir, &part).and_then(|_| fs::rename(&part, dest).map_err(Into::into));
     if done.is_err() {
         let _ = fs::remove_file(&part);
@@ -4013,13 +4570,17 @@ fn zip_dir(dir: &Path, dest: &Path) -> zip::result::ZipResult<()> {
 
 fn write_zip(dir: &Path, dest: &Path) -> zip::result::ZipResult<()> {
     let parent = dir.parent().unwrap_or(dir);
-    let mut files = vec![];
-    walk_files(dir, &mut files);
-    let mut zw = zip::ZipWriter::new(fs::File::create(dest)?);
-    for f in files {
+    let files = complete_tree(dir)?;
+    let mut zw = zip::ZipWriter::new(fs::OpenOptions::new().write(true).create_new(true).open(dest)?);
+    for (f, is_dir) in files {
+        let filename = slash_path(f.strip_prefix(parent).unwrap_or(&f));
+        if is_dir {
+            zw.add_directory(filename, zip::write::SimpleFileOptions::default())?;
+            continue;
+        }
         let size = fs::metadata(&f)?.len();
         let opts = zip::write::SimpleFileOptions::default().large_file(size > u32::MAX as u64);
-        zw.start_file(slash_path(f.strip_prefix(parent).unwrap_or(&f)), opts)?;
+        zw.start_file(filename, opts)?;
         std::io::copy(&mut fs::File::open(&f)?, &mut zw)?;
     }
     zw.finish()?;
@@ -4324,6 +4885,7 @@ fn list_mods(installation: Option<String>) -> CmdResult<Vec<Mod>> {
 /// Enables/disables a mod the way launchers do: foo.jar <-> foo.jar.disabled.
 #[tauri::command(async)]
 fn toggle_mod(path: String) -> CmdResult<String> {
+    let _guard = MOD_WRITES.try_lock().map_err(|_| "Another mod operation is in progress")?;
     let mc = mc_dir();
     toggle_entry(&mc, entry_inside(&mc, &path)?)
 }
@@ -4356,29 +4918,20 @@ fn toggle_entry(mc: &Path, p: PathBuf) -> CmdResult<String> {
         return Err("not a mod".into());
     }
     let next = toggled(&p)?;
-    let real = if p.is_symlink() { Some(fs::canonicalize(&p).map_err(err)?) } else { None };
-    // a plain file, or a link 0.1.3 turned off alone: only this name changes
-    let Some(real) = real.filter(|r| is_off(r) == is_off(&p)) else {
+    let real = fs::canonicalize(&p).map_err(err)?;
+    // A link 0.1.3 turned off by itself keeps that independent state.
+    if is_off(&real) != is_off(&p) {
         name_free(&next)?;
         fs::rename(&p, &next).map_err(err)?;
         return Ok(next.to_string_lossy().into());
-    };
+    }
     let real_next = toggled(&real)?;
     name_free(&real_next)?;
 
-    let mut games = vec![mc.to_path_buf()];
-    games.extend(visible_children(&mc.join("installations")).into_iter().map(|(_, g)| g));
-    let mut links = vec![(p.clone(), next.clone())];
-    for mods in games.iter().map(|g| g.join("mods")).filter(|m| !m.is_symlink()) {
-        let mods = canon(&mods);
-        for e in fs::read_dir(&mods).into_iter().flatten().flatten() {
-            let link = mods.join(e.file_name());
-            if link != p && link.is_symlink() && canon(&link) == real {
-                let to = if is_off(&link) == is_off(&real) { toggled(&link)? } else { link.clone() };
-                links.push((link, to));
-            }
-        }
-    }
+    let links = mod_links(mc, &real).into_iter().map(|link| {
+        let to = if is_off(&link) == is_off(&real) { toggled(&link)? } else { link.clone() };
+        Ok((link, to))
+    }).collect::<CmdResult<Vec<_>>>()?;
     for (link, to) in &links {
         if to != link {
             name_free(to)?;
@@ -4399,6 +4952,17 @@ fn toggle_entry(mc: &Path, p: PathBuf) -> CmdResult<String> {
     Ok(next.to_string_lossy().into())
 }
 
+fn mod_links(mc: &Path, real: &Path) -> Vec<PathBuf> {
+    let mut games = vec![mc.to_path_buf()];
+    for area in ["installations", "standards"] {
+        games.extend(visible_children(&mc.join(area)).into_iter().map(|(_, g)| g));
+    }
+    let dirs: std::collections::BTreeSet<_> = games.into_iter().map(|g| canon(&g.join("mods"))).collect();
+    dirs.into_iter().flat_map(|mods| visible_children(&mods).into_iter().map(|(_, p)| p))
+        .filter(|p| p.is_symlink() && fs::canonicalize(p).is_ok_and(|p| p == real))
+        .collect()
+}
+
 /// Copies the picked files ending in `ext` into `dir`, never overwriting.
 fn copy_in(dir: &Path, files: &[String], ext: &str) -> CmdResult<usize> {
     fs::create_dir_all(dir).map_err(err)?;
@@ -4417,6 +4981,7 @@ fn copy_in(dir: &Path, files: &[String], ext: &str) -> CmdResult<usize> {
 
 #[tauri::command(async)]
 fn add_mods(installation: Option<String>, files: Vec<String>) -> CmdResult<usize> {
+    let _guard = MOD_WRITES.try_lock().map_err(|_| "Another mod operation is in progress")?;
     copy_in(&mods_dir(installation.as_deref())?, &files, ".jar")
 }
 
@@ -4432,6 +4997,8 @@ fn http() -> &'static reqwest::Client {
     static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
             // Modrinth asks every client to identify itself
             .user_agent(concat!("MIM/", env!("CARGO_PKG_VERSION"), " (Minecraft Installation Manager)"))
             .build()
@@ -4440,7 +5007,7 @@ fn http() -> &'static reqwest::Client {
 }
 
 async fn send_json(rb: reqwest::RequestBuilder) -> CmdResult<Value> {
-    let r = rb.send().await.map_err(err)?;
+    let r = rb.timeout(std::time::Duration::from_secs(60)).send().await.map_err(err)?;
     match r.status() {
         s if s.is_success() => r.json().await.map_err(err),
         s if s == 404 => Err("Nothing on Modrinth at that link".into()),
@@ -4523,14 +5090,16 @@ async fn resolve_link(link: String) -> CmdResult<LinkInfo> {
 fn inst_target(name: &str) -> CmdResult<(PathBuf, String, String)> {
     let dir = game_dir(Some(name))?;
     let profiles = read_profiles()?;
-    let vid = profiles["profiles"]
+    let here = canon(&dir);
+    let mut matching = profiles["profiles"]
         .as_object()
-        .and_then(|m| {
-            m.values()
-                .find(|p| p["gameDir"].as_str() == Some(dir.to_string_lossy().as_ref()))
-        })
+        .into_iter().flat_map(|m| m.values()).filter(|p| profile_dir(&mc_dir(), p) == here);
+    let vid = matching.next()
         .and_then(|p| p["lastVersionId"].as_str())
         .ok_or(format!("\"{name}\" isn't in the launcher, so MIM can't tell its version"))?;
+    if matching.any(|p| p["lastVersionId"].as_str() != Some(vid)) {
+        return Err(format!("Launcher profiles sharing \"{name}\" run different versions. Give them separate game folders first."));
+    }
     let (loader, game) = parse_version_id(vid);
     Ok((dir, game, loader))
 }
@@ -4542,18 +5111,30 @@ fn sha512_hex(bytes: &[u8]) -> String {
 
 /// Downloads to `dest` (via a .part file), checking the hash when given.
 async fn download(url: &str, sha512: Option<&str>, dest: &Path) -> CmdResult<()> {
-    let r = http().get(url).send().await.map_err(err)?;
+    use sha2::Digest;
+    use std::io::Write;
+    let mut r = http().get(url).send().await.map_err(err)?;
     if !r.status().is_success() {
         return Err(format!("download failed ({})", r.status()));
     }
-    let bytes = r.bytes().await.map_err(err)?;
-    if sha512.is_some_and(|h| h != sha512_hex(&bytes)) {
-        return Err("download didn't match its checksum".into());
-    }
     fs::create_dir_all(dest.parent().ok_or("bad path")?).map_err(err)?;
-    let part = dest.with_file_name(format!("{}.part", dest.file_name().ok_or("bad path")?.to_string_lossy()));
-    fs::write(&part, &bytes).map_err(err)?;
-    fs::rename(&part, dest).map_err(err)
+    let part = temporary_sibling(dest);
+    let result = async {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(err)?;
+        let mut hash = sha2::Sha512::new();
+        while let Some(chunk) = r.chunk().await.map_err(err)? {
+            if sha512.is_some() { hash.update(&chunk); }
+            file.write_all(&chunk).map_err(err)?;
+        }
+        if sha512.is_some_and(|expected| format!("{:x}", hash.finalize()) != expected) {
+            return Err("download didn't match its checksum".into());
+        }
+        file.sync_all().map_err(err)?;
+        drop(file);
+        fs::rename(&part, dest).map_err(err)
+    }.await;
+    if result.is_err() { let _ = fs::remove_file(part); }
+    result
 }
 
 /// Newest version for the game version (and loader, for mods and modpacks) —
@@ -4674,58 +5255,124 @@ struct ImportReport {
     skipped: Vec<String>,
 }
 
-enum Fetched {
-    Added(String, Vec<String>), // title, required dependencies
-    Skipped(String),
-    Quiet, // a dependency that's already there
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ModRequirement {
+    project: Option<String>,
+    version: Option<String>,
 }
 
-/// Puts one project (a mod, resource pack or shader) into the installation.
-async fn fetch_project(p: Value, dir: PathBuf, game: String, loader: String, have: bool, dep: bool) -> Fetched {
-    let title = p["title"].as_str().unwrap_or("?").to_string();
-    let kind = p["project_type"].as_str().unwrap_or("");
-    if have {
-        return if dep { Fetched::Quiet } else { Fetched::Skipped(format!("{title} (already installed)")) };
+fn required_mods(version: &Value) -> Vec<ModRequirement> {
+    version["dependencies"].as_array().into_iter().flatten()
+        .filter(|dep| dep["dependency_type"] == "required")
+        .map(|dep| ModRequirement {
+            project: dep["project_id"].as_str().map(String::from),
+            version: dep["version_id"].as_str().map(String::from),
+        }).collect()
+}
+
+fn mod_satisfies(version: &Value, requirement: &ModRequirement) -> bool {
+    if requirement.version.is_none() && requirement.project.is_none() { return false; }
+    requirement.project.as_ref().is_none_or(|id| version["project_id"] == id.as_str())
+        && requirement.version.as_ref().is_none_or(|id| version["id"] == id.as_str())
+}
+
+fn compatible_mod(version: &Value, game: &str, loader: &str) -> bool {
+    strs(&version["game_versions"]).iter().any(|v| v == game)
+        && strs(&version["loaders"]).iter().any(|v| v == loader)
+}
+
+async fn versions_for_hashes(hashes: &[String]) -> CmdResult<Value> {
+    if hashes.is_empty() { return Ok(json!({})); }
+    send_json(http().post(format!("{MR}/v2/version_files")).json(&json!({"hashes": hashes, "algorithm": "sha512"}))).await
+}
+
+struct ProjectDownload {
+    title: String,
+    rel: PathBuf,
+    url: String,
+    hash: Option<String>,
+}
+
+async fn plan_project_downloads(
+    ids: Vec<String>,
+    dir: &Path,
+    game: &str,
+    loader: &str,
+    only: Option<&str>,
+    report: &mut ImportReport,
+) -> CmdResult<Vec<ProjectDownload>> {
+    use std::collections::{HashSet, VecDeque};
+    let hashes: Vec<_> = if only.is_none() {
+        jar_hashes(&dir.join("mods"), false).into_iter().map(|(hash, _)| hash).collect()
+    } else { vec![] };
+    let installed = versions_for_hashes(&hashes).await?;
+    let mut enabled: Vec<_> = installed.as_object().into_iter().flat_map(|map| map.values())
+        .filter(|v| compatible_mod(v, game, loader)).cloned().collect();
+    let mut queue: VecDeque<_> = ids.into_iter().map(|project| (ModRequirement { project: Some(project), version: None }, false)).collect();
+    let mut seen = HashSet::new();
+    let mut destinations = HashSet::new();
+    let mut downloads = vec![];
+    while let Some((req, dependency)) = queue.pop_front() {
+        if !seen.insert(req.clone()) { continue; }
+        let pinned = match &req.version {
+            Some(id) => Some(send_json(http().get(format!("{MR}/v2/version/{id}"))).await?),
+            None => None,
+        };
+        let project_id = req.project.as_deref().or_else(|| pinned.as_ref()?.get("project_id")?.as_str())
+            .ok_or("A required mod is missing its Modrinth project or version ID")?;
+        let project = send_json(http().get(format!("{MR}/v2/project/{project_id}"))).await?;
+        let title = project["title"].as_str().unwrap_or(project_id).to_string();
+        let kind = project["project_type"].as_str().unwrap_or("");
+        if only.is_some_and(|wanted| kind != wanted) {
+            report.skipped.push(format!("{title} (not a {})", if only == Some("shader") { "shader" } else { "resource pack" }));
+            continue;
+        }
+        if enabled.iter().any(|v| mod_satisfies(v, &req)) {
+            if !dependency { report.skipped.push(format!("{title} (already installed)")); }
+            continue;
+        }
+        if enabled.iter().any(|v| v["project_id"] == project_id) {
+            return Err(format!("{title} is already enabled at a different version than required"));
+        }
+        let folder = match kind {
+            "mod" if loader != "vanilla" => "mods",
+            "resourcepack" => "resourcepacks",
+            "shader" => "shaderpacks",
+            _ if dependency => return Err(format!("Can't install required mod {title}")),
+            _ => { report.skipped.push(format!("{title} (unsupported project for {loader})")); continue; }
+        };
+        let version = match pinned {
+            Some(version) if mod_satisfies(&version, &req) && compatible_mod(&version, game, loader) => Some(version),
+            Some(_) => None,
+            None => pick_version(project_id, kind, game, loader).await?,
+        };
+        let file = version.as_ref().and_then(primary_file);
+        let Some((url, name, hash)) = file else {
+            if dependency { return Err(format!("No compatible required build for {title}")); }
+            report.skipped.push(format!("{title} (no {game} {loader} build)"));
+            continue;
+        };
+        let rel = safe_join(Path::new(folder), &name)?;
+        if dir.join(&rel).symlink_metadata().is_ok() || !destinations.insert(rel.clone()) {
+            if dependency { return Err(format!("{title} conflicts with an existing file")); }
+            report.skipped.push(format!("{title} (a file with that name already exists)"));
+            continue;
+        }
+        let version = version.unwrap();
+        queue.extend(required_mods(&version).into_iter().map(|req| (req, true)));
+        if kind == "mod" { enabled.push(version); }
+        downloads.push(ProjectDownload { title, rel, url, hash });
     }
-    let folder = match kind {
-        "mod" if loader == "vanilla" => return Fetched::Skipped(format!("{title} (needs Fabric)")),
-        "mod" => "mods",
-        "resourcepack" => "resourcepacks",
-        "shader" => "shaderpacks",
-        other => return Fetched::Skipped(format!("{title} ({other}s import on their own)")),
-    };
-    let id = p["id"].as_str().unwrap_or("");
-    let v = match pick_version(id, kind, &game, &loader).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return Fetched::Skipped(format!("{title} (no {game} {loader} version)")),
-        Err(e) => return Fetched::Skipped(format!("{title} ({e})")),
-    };
-    let Some((url, name, hash)) = primary_file(&v) else {
-        return Fetched::Skipped(format!("{title} (no file)"));
-    };
-    let dest = dir.join(folder).join(&name);
-    if dest.exists() {
-        return if dep { Fetched::Quiet } else { Fetched::Skipped(format!("{title} (already installed)")) };
-    }
-    if let Err(e) = download(&url, hash.as_deref(), &dest).await {
-        return Fetched::Skipped(format!("{title} ({e})"));
-    }
-    let deps = v["dependencies"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|d| d["dependency_type"] == "required")
-                .filter_map(|d| d["project_id"].as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    Fetched::Added(title, deps)
+    Ok(downloads)
 }
 
 /// `dir/rel` if `rel` stays inside `dir` (pack paths come from strangers).
 fn safe_join(dir: &Path, rel: &str) -> CmdResult<PathBuf> {
     let p = Path::new(rel);
-    if rel.is_empty() || !p.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+    if rel.is_empty() || rel.contains(['\\', ':', '\0'])
+        || rel.split('/').any(|part| matches!(part, "" | "." | "..")
+            || (cfg!(windows) && !valid_name(part.trim_start_matches('.'))))
+        || !p.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
         return Err(format!("unsafe path in pack: {rel}"));
     }
     Ok(dir.join(p))
@@ -4738,7 +5385,77 @@ fn allowed_host(url: &str) -> bool {
         .any(|h| url.starts_with(&format!("https://{h}/")))
 }
 
-/// Downloads a .mrpack's files and unpacks its overrides into `dir`.
+struct ModStaging(PathBuf);
+
+impl ModStaging {
+    fn new(dir: &Path) -> CmdResult<Self> {
+        let path = dir.join(format!(".mim-stage-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).map_err(err)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ModStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Walk actual directory entries to ensure an imported pack cannot change shared data.
+fn pack_destination(dir: &Path, rel: &Path) -> CmdResult<PathBuf> {
+    let mut at = dir.to_path_buf();
+    for component in rel.components() {
+        at.push(component);
+        match at.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return Err(format!("{} is linked. Import into a private installation.", at.display())),
+            Ok(meta) if at != dir.join(rel) && !meta.is_dir() => return Err(format!("{} is not a folder", at.display())),
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(err(e)),
+        }
+    }
+    Ok(at)
+}
+
+fn publish_pack(dir: &Path, inputs: &std::collections::BTreeMap<PathBuf, PathBuf>) -> CmdResult<()> {
+    let mut jobs = vec![];
+    for (rel, staged) in inputs {
+        let dest = pack_destination(dir, rel)?;
+        match dest.symlink_metadata() {
+            Ok(meta) if meta.is_file() && fs::read(staged).map_err(err)? == fs::read(&dest).map_err(err)? => (),
+            Ok(_) => return Err(format!("The pack would replace {}. Import into a clean installation.", rel.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => jobs.push((rel, staged)),
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let mut made = vec![];
+    let mut folders = vec![];
+    let result = (|| {
+        for (rel, staged) in jobs {
+            let dest = pack_destination(dir, rel)?;
+            let mut parent = dir.to_path_buf();
+            for part in rel.parent().ok_or("missing pack folder")?.components() {
+                parent.push(part);
+                match fs::create_dir(&parent) {
+                    Ok(()) => folders.push(parent.clone()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() && !parent.is_symlink() => (),
+                    Err(e) => return Err(err(e)),
+                }
+            }
+            // A hard link publishes a complete file and fails if a file appeared
+            // at the destination since preflight.
+            fs::hard_link(staged, &dest).map_err(err)?;
+            made.push(dest);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for path in made { let _ = fs::remove_file(path); }
+        for path in folders.into_iter().rev() { let _ = fs::remove_dir(path); }
+    }
+    result
+}
+
 async fn install_mrpack(
     project: &str,
     dir: &Path,
@@ -4747,69 +5464,88 @@ async fn install_mrpack(
     report: &mut ImportReport,
     p: &Progress,
 ) -> CmdResult<()> {
-    let v = pick_version(project, "modpack", game, loader)
-        .await?
+    if dir.is_symlink() {
+        return Err("This installation points to a shared folder. Import into a private installation.".into());
+    }
+    let v = pick_version(project, "modpack", game, loader).await?
         .ok_or(format!("This pack has no {game} {loader} version"))?;
     let (url, name, hash) = primary_file(&v).ok_or("This pack has no file")?;
     p.say(format!("Downloading {name}"));
-    let tmp = dir.join(".mim").join("pack.mrpack");
-    download(&url, hash.as_deref(), &tmp).await?;
-    // ponytail: zip_read skips entries over 16 MB, fine for configs, not for huge bundled packs
-    let mut entries = zip_read(&tmp, &|n| {
-        n == "modrinth.index.json" || n.starts_with("overrides/") || n.starts_with("client-overrides/")
-    });
-    let _ = fs::remove_file(&tmp);
-    let index: Value = entries
-        .iter()
-        .find(|(n, _)| n == "modrinth.index.json")
-        .and_then(|(_, b)| serde_json::from_slice(b).ok())
-        .ok_or("not a Modrinth pack")?;
+    let staging = ModStaging::new(dir)?;
+    let archive = staging.0.join("pack.mrpack");
+    download(&url, hash.as_deref(), &archive).await?;
 
-    // client-overrides sort after overrides, so they win
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, bytes) in &entries {
-        let rel = name
-            .strip_prefix("client-overrides/")
-            .or(name.strip_prefix("overrides/"));
-        let Some(rel) = rel.filter(|r| !r.is_empty() && !r.ends_with('/')) else { continue };
-        let p = safe_join(dir, rel)?;
-        fs::create_dir_all(p.parent().unwrap()).map_err(err)?;
-        fs::write(&p, bytes).map_err(err)?;
-    }
-
+    let (index, overrides) = read_pack_layers(&archive, &staging.0)?;
+    let files = index["files"].as_array().ok_or("Modpack index has no files list")?;
     let mut jobs = vec![];
-    for f in index["files"].as_array().into_iter().flatten() {
-        if f["env"]["client"] == "unsupported" {
-            continue;
-        }
-        let path = f["path"].as_str().unwrap_or("");
-        let dest = safe_join(dir, path)?;
-        let name = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let Some(url) = strs(&f["downloads"]).into_iter().find(|u| allowed_host(u)) else {
-            report.skipped.push(format!("{name} (download from an unknown site)"));
-            continue;
-        };
-        let hash = f["hashes"]["sha512"].as_str().map(String::from);
+    let mut inputs = std::collections::BTreeMap::new();
+    for f in files {
+        if f["env"]["client"] == "unsupported" { continue; }
+        let path = f["path"].as_str().ok_or("Modpack file has no path")?;
+        let rel = safe_join(Path::new(""), path)?;
+        if inputs.contains_key(&rel) { return Err(format!("Duplicate modpack path: {path}")); }
+        let url = strs(&f["downloads"]).into_iter().find(|u| allowed_host(u))
+            .ok_or_else(|| format!("No allowed download for {path}"))?;
+        let hash = f["hashes"]["sha512"].as_str().ok_or_else(|| format!("Missing checksum for {path}"))?.to_string();
+        let label = path.to_owned();
+        let staged = staging.0.join(format!("download-{}", jobs.len()));
+        inputs.insert(rel, staged.clone());
         jobs.push(async move {
-            download(&url, hash.as_deref(), &dest)
-                .await
-                .map(|_| name.clone())
-                .map_err(|e| format!("{name} ({e})"))
+            download(&url, Some(&hash), &staged).await.map(|_| label.clone()).map_err(|e| format!("{label}: {e}"))
         });
     }
-    for r in in_chunks(jobs, p, done_label).await? {
-        match r {
-            Ok(n) => report.added.push(n),
-            Err(e) => report.skipped.push(e),
-        }
-    }
+    let results = in_chunks(jobs, p, done_label).await?;
+    for r in results { r?; }
+    // Index downloads are first, general overrides second, client overrides last.
+    for (_, layer) in overrides { inputs.extend(layer); }
+    publish_pack(dir, &inputs)?;
+    report.added.extend(inputs.keys().map(|rel| rel.to_string_lossy().into_owned()));
     Ok(())
+}
+
+type PackLayers = std::collections::BTreeMap<u8, std::collections::BTreeMap<PathBuf, PathBuf>>;
+
+fn read_pack_layers(archive: &Path, staging: &Path) -> CmdResult<(Value, PackLayers)> {
+    use std::io::Read;
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive).map_err(err)?).map_err(err)?;
+    let mut layers = PackLayers::new();
+    let mut index = None;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(err)?;
+        let name = entry.name().map_err(err)?.into_owned();
+        if name == "modrinth.index.json" {
+            let mut bytes = vec![];
+            entry.by_ref().take((16 << 20) + 1).read_to_end(&mut bytes).map_err(err)?;
+            if bytes.len() > 16 << 20 || index.is_some() { return Err("Invalid Modrinth pack index".into()); }
+            index = Some(serde_json::from_slice(&bytes).map_err(err)?);
+            continue;
+        }
+        if entry.is_dir() { continue; }
+        let (layer, rel) = if let Some(rel) = name.strip_prefix("client-overrides/") {
+            (1, rel)
+        } else if let Some(rel) = name.strip_prefix("overrides/") {
+            (0, rel)
+        } else {
+            continue;
+        };
+        let rel = safe_join(Path::new(""), rel)?;
+        let staged = staging.join(format!("override-{i}"));
+        if layers.entry(layer).or_default().insert(rel, staged.clone()).is_some() {
+            return Err("Duplicate override in one modpack layer".into());
+        }
+        let mut out = fs::File::create(staged).map_err(err)?;
+        std::io::copy(&mut entry, &mut out).map_err(err)?;
+    }
+    Ok((index.ok_or("Not a Modrinth pack")?, layers))
 }
 
 /// Imports whatever the links point at into an installation, matching its
 /// game version and loader, and pulls in required dependencies.
+static MOD_WRITES: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
 #[tauri::command]
 async fn import_links(app: tauri::AppHandle, links: Vec<String>, installation: String, only: Option<String>) -> CmdResult<ImportReport> {
+    let _guard = MOD_WRITES.lock().await;
     import_in(&links, &installation, only.as_deref(), &Progress::new(Some(app))).await
 }
 
@@ -4851,59 +5587,37 @@ async fn import_in(links: &[String], installation: &str, only: Option<&str>, p: 
     }
     p.say("Checking what's already installed");
 
-    // projects already in mods/, so nothing comes in twice
-    let hashes: Vec<String> = jar_hashes(&dir.join("mods"), true).into_iter().map(|(h, _)| h).collect();
-    let installed = if hashes.is_empty() {
-        Value::Null
-    } else {
-        send_json(http().post(format!("{MR}/v2/version_files")).json(&json!({"hashes": hashes, "algorithm": "sha512"})))
-            .await
-            .unwrap_or(Value::Null)
-    };
-    let have: std::collections::HashSet<String> = installed
-        .as_object()
-        .map(|m| m.values().filter_map(|v| v["project_id"].as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let downloads = plan_project_downloads(queue, &dir, &game, &loader, only, &mut report).await?;
+    if downloads.is_empty() { return Ok(report); }
+    let staging = ModStaging::new(&dir)?;
+    let mut inputs = vec![];
+    let jobs: Vec<_> = downloads.into_iter().enumerate().map(|(i, job)| {
+        let staged = staging.0.join(format!("download-{i}"));
+        inputs.push((job.rel, staged.clone()));
+        async move { download(&job.url, job.hash.as_deref(), &staged).await.map(|_| job.title) }
+    }).collect();
+    let completed = in_chunks(jobs, p, done_label).await?.into_iter().collect::<CmdResult<Vec<_>>>()?;
 
-    let mut seen = std::collections::HashSet::new();
-    let mut dep = false;
-    while !queue.is_empty() {
-        let ids: Vec<String> = queue.drain(..).filter(|id| seen.insert(id.clone())).collect();
-        if ids.is_empty() {
-            break;
-        }
-        let projects = send_json(http().get(format!("{MR}/v2/projects")).query(&[("ids", json!(ids).to_string())])).await?;
-        let (projects, others): (Vec<_>, Vec<_>) = projects
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .partition(|p| only.is_none_or(|k| p["project_type"] == k));
-        report.skipped.extend(others.iter().map(|p| format!("{} (not a {only_label})", p["title"].as_str().unwrap_or("?"))));
-        let jobs: Vec<_> = projects
-            .into_iter()
-            .map(|p| {
-                let has = p["id"].as_str().is_some_and(|id| have.contains(id));
-                fetch_project(p, dir.clone(), game.clone(), loader.clone(), has, dep)
-            })
-            .collect();
-        let label = |f: &Fetched| match f {
-            Fetched::Added(t, _) => t.clone(),
-            Fetched::Skipped(s) => format!("skipped {s}"),
-            Fetched::Quiet => String::new(),
-        };
-        for r in in_chunks(jobs, p, label).await? {
-            match r {
-                Fetched::Added(t, deps) => {
-                    report.added.push(t);
-                    queue.extend(deps.into_iter().filter(|d| !have.contains(d)));
-                }
-                Fetched::Skipped(s) => report.skipped.push(s),
-                Fetched::Quiet => {}
+    let mut made = vec![];
+    for (rel, staged) in inputs {
+        let dest = dir.join(rel);
+        let result = (|| {
+            fs::create_dir_all(dest.parent().ok_or("Missing download folder")?).map_err(err)?;
+            let parent = fs::canonicalize(dest.parent().unwrap()).map_err(err)?;
+            let dest = parent.join(dest.file_name().unwrap());
+            if !parent.starts_with(canon(&mc_dir())) { return Err("The download folder is outside Minecraft".to_string()); }
+            fs::hard_link(staged, &dest).map_err(err)?;
+            Ok(dest)
+        })();
+        match result {
+            Ok(dest) => made.push(dest),
+            Err(e) => {
+                for path in made { let _ = fs::remove_file(path); }
+                return Err(e);
             }
         }
-        dep = true; // later rounds are dependencies
     }
+    report.added.extend(completed);
     Ok(report)
 }
 
@@ -4911,6 +5625,7 @@ async fn import_in(links: &[String], installation: &str, only: Option<&str>, p: 
 /// installation's version and loader. Old jars go to the Trash.
 #[tauri::command]
 async fn update_mods(app: tauri::AppHandle, installation: String) -> CmdResult<ImportReport> {
+    let _guard = MOD_WRITES.lock().await;
     update_in(&installation, &Progress::new(Some(app))).await
 }
 
@@ -4970,26 +5685,33 @@ async fn update_in(installation: &str, p: &Progress) -> CmdResult<ImportReport> 
     }
     let hashes: Vec<String> = current.iter().map(|(h, _)| h.clone()).collect();
     let latest = latest_for(&hashes, &loader, &game).await?;
+    let staging = ModStaging::new(&dir)?;
+    let mut swaps = vec![];
+    let mut changed = vec![];
     let mut jobs = vec![];
-    for (hash, old) in current {
-        let Some((url, name, new_hash)) = latest.get(&hash).and_then(primary_file) else { continue };
-        if new_hash.as_deref() == Some(hash.as_str()) {
-            continue; // already newest
+    for (hash, old) in &current {
+        let Some(version) = latest.get(hash) else { continue };
+        let Some((url, name, new_hash)) = primary_file(version) else { continue };
+        if new_hash.as_deref() == Some(hash.as_str()) { continue; }
+        if old.is_symlink() || !mod_links(&mc_dir(), &canon(old)).is_empty() {
+            return Err(format!("{} is linked. Make it private before updating.", file_name(old)));
         }
-        let dest = mods.join(&name);
+        let staged = staging.0.join(format!("download-{}", jobs.len()));
+        swaps.push((old.clone(), staged.clone(), name.clone()));
+        changed.push((hash.clone(), version.clone()));
         jobs.push(async move {
-            download(&url, new_hash.as_deref(), &dest)
-                .await
-                .and_then(|_| if dest != old { trash::delete(&old).map_err(err) } else { Ok(()) })
-                .map(|_| name.clone())
-                .map_err(|e| format!("{name} ({e})"))
+            download(&url, new_hash.as_deref(), &staged).await.map(|_| name)
         });
     }
-    for r in in_chunks(jobs, p, done_label).await? {
-        match r {
-            Ok(n) => report.added.push(n),
-            Err(e) => report.skipped.push(e),
-        }
+    if swaps.is_empty() { return Ok(report); }
+    verify_mod_dependencies(&current, &changed, &[], &game, &loader).await?;
+    let names = in_chunks(jobs, p, done_label).await?.into_iter().collect::<CmdResult<Vec<_>>>()?;
+    if !same_mods(&mods, &current) { return Err("Mods changed while updating. Try again.".into()); }
+    let replaced = dir.join(format!(".mim-replaced-mods-{}", uuid::Uuid::new_v4()));
+    swap_mods_and_remove(&mods, &replaced, &swaps, &[])?;
+    report.added.extend(names);
+    if trash::delete(&replaced).is_err() {
+        report.skipped.push(format!("Previous jars kept in {}", replaced.display()));
     }
     Ok(report)
 }
@@ -5035,6 +5757,7 @@ struct UpgradeTarget {
 struct UpgradeScan {
     game: String,
     loader: String,
+    revision: String,
     mods: Vec<UpgradeMod>,
     /// newer releases, newest first
     targets: Vec<UpgradeTarget>,
@@ -5101,15 +5824,7 @@ async fn scan_upgrade_in(installation: &str, p: &Progress) -> CmdResult<UpgradeS
         .collect();
 
     p.say("Looking for newer versions");
-    // ponytail: newest 40 releases at most, plenty unless jumping from 1.12
-    let newer: Vec<String> = list_game_versions()
-        .await?
-        .into_iter()
-        .filter(|v| v.kind == "release")
-        .map(|v| v.id)
-        .take_while(|id| *id != game)
-        .take(40)
-        .collect();
+    let newer = newer_game_versions(&game).await?.into_iter().take(40);
     let supported = loader_games(&loader).await?;
     let jobs: Vec<_> = newer
         .into_iter()
@@ -5131,7 +5846,60 @@ async fn scan_upgrade_in(installation: &str, p: &Progress) -> CmdResult<UpgradeS
             Ok(UpgradeTarget { loader_ok: supported.as_ref().is_none_or(|s| s.contains(&g)), missing: missing?, game: g })
         })
         .collect::<CmdResult<_>>()?;
-    Ok(UpgradeScan { game, loader, mods, targets })
+    let revision = upgrade_revision(&game, &loader, &current);
+    Ok(UpgradeScan { game, loader, revision, mods, targets })
+}
+
+fn upgrade_revision(game: &str, loader: &str, mods: &[(String, PathBuf)]) -> String {
+    let mut mods = mods.to_vec();
+    mods.sort();
+    sha512_hex(json!([game, loader, mods.iter().map(|(hash, path)| (hash, file_name(path))).collect::<Vec<_>>()]).to_string().as_bytes())
+}
+
+async fn newer_game_versions(game: &str) -> CmdResult<Vec<String>> {
+    newer_releases(list_game_versions().await?, game)
+}
+
+fn newer_releases(mut versions: Vec<GameVersion>, game: &str) -> CmdResult<Vec<String>> {
+    let current = match game {
+        "latest-release" => versions.iter().find(|v| v.kind == "release").map(|v| v.id.as_str()),
+        "latest-snapshot" => versions.first().map(|v| v.id.as_str()),
+        id => Some(id),
+    };
+    let index = versions.iter().position(|v| Some(v.id.as_str()) == current)
+        .ok_or_else(|| format!("Can't determine which versions are newer than {game}"))?;
+    versions.truncate(index);
+    Ok(versions.into_iter().filter(|v| v.kind == "release").map(|v| v.id).collect())
+}
+
+fn same_mods(dir: &Path, expected: &[(String, PathBuf)]) -> bool {
+    let mut now = jar_hashes(dir, false);
+    now.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    now == expected
+}
+
+async fn verify_mod_dependencies(
+    current: &[(String, PathBuf)], changed: &[(String, Value)], removed: &[PathBuf], game: &str, loader: &str,
+) -> CmdResult<()> {
+    if changed.is_empty() { return Ok(()); }
+    let unchanged: Vec<_> = current.iter()
+        .filter(|(hash, path)| !removed.contains(path) && !changed.iter().any(|(old, _)| old == hash))
+        .map(|(hash, _)| hash.clone()).collect();
+    let installed = versions_for_hashes(&unchanged).await?;
+    let enabled: Vec<_> = installed.as_object().into_iter().flat_map(|map| map.values())
+        .filter(|v| compatible_mod(v, game, loader))
+        .chain(changed.iter().map(|(_, version)| version)).collect();
+    for version in &enabled {
+        for req in required_mods(version) {
+            if !enabled.iter().any(|v| mod_satisfies(v, &req)) {
+                let id = req.version.or(req.project).unwrap_or_default();
+                return Err(format!("A required mod build ({id}) would be missing after this change"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Moves the installation to `game`: installs its loader there, swaps every
@@ -5144,101 +5912,122 @@ async fn upgrade_installation(
     installation: String,
     game: String,
     remove: Vec<String>,
+    keep: Vec<String>,
+    revision: String,
 ) -> CmdResult<ImportReport> {
-    upgrade_in(&installation, &game, &remove, &Progress::new(Some(app))).await
+    let _mods = MOD_WRITES.lock().await;
+    let _profiles = PROFILE_WRITES.lock().await;
+    upgrade_in(&installation, &game, &remove, &keep, &revision, &Progress::new(Some(app))).await
 }
 
-async fn upgrade_in(installation: &str, game: &str, remove: &[String], p: &Progress) -> CmdResult<ImportReport> {
+async fn upgrade_in(installation: &str, game: &str, remove: &[String], keep: &[String], revision: &str, p: &Progress) -> CmdResult<ImportReport> {
     launcher_closed()?;
-    let (dir, _, loader) = inst_target(installation)?;
-    let mods = dir.join("mods"); // through a link, this upgrades the shared jars
+    let (dir, current_game, loader) = inst_target(installation)?;
+    let mods = dir.join("mods");
+    let game_identity = canon(&dir);
+    let view = read_profiles()?;
+    let matches = view["profiles"].as_object().into_iter().flat_map(|m| m.values())
+        .filter(|profile| profile_dir(&mc_dir(), profile) == game_identity).count();
+    let mods_identity = canon(&mods);
+    let shared_mods = installation_names().iter().filter(|name| name.as_str() != installation)
+        .any(|name| canon(&installations_dir().join(name).join("mods")) == mods_identity);
+    if matches != 1 || shared_mods || mods.is_symlink() {
+        return Err("This installation shares a game or mods folder. Make it private before upgrading.".into());
+    }
     let current = jar_hashes(&mods, false);
+    if revision != upgrade_revision(&current_game, &loader, &current) {
+        return Err("The installation changed since the upgrade scan. Reopen Upgrade to scan again.".into());
+    }
+    if !newer_game_versions(&current_game).await?.iter().any(|target| target == game) {
+        return Err(format!("{game} isn't a newer release than {current_game}"));
+    }
     let hashes: Vec<String> = current.iter().map(|(h, _)| h.clone()).collect();
     p.say(format!("Checking mods for {game}"));
     let latest = latest_for(&hashes, &loader, game).await?;
     // the loader first: if it can't be installed, nothing else has changed
     let version_id = install_loader(&loader, game, None, p).await?;
 
-    let staging = dir.join(".mim").join("upgrade");
-    let _ = fs::remove_dir_all(&staging);
+    let staging = ModStaging::new(&dir)?;
     let mut report = ImportReport { title: game.into(), ..Default::default() };
-    let (mut swaps, mut drop, mut jobs) = (vec![], vec![], vec![]);
-    for (hash, old) in current {
-        let file = file_name(&old);
+    let (mut swaps, mut removed, mut jobs) = (vec![], vec![], vec![]);
+    let mut changed = vec![];
+    for (hash, old) in &current {
+        let file = file_name(old);
         if remove.contains(&file) {
-            drop.push(old);
+            removed.push(old.clone());
             report.skipped.push(file);
             continue;
         }
-        let Some((url, name, new_hash)) = latest.get(&hash).and_then(primary_file) else { continue };
-        if new_hash.as_deref() == Some(hash.as_str()) {
-            continue; // the same file covers both versions
+        let Some((version, (url, name, new_hash))) = latest.get(hash).and_then(|v| Some((v, primary_file(v)?))) else {
+            if keep.contains(&file) { continue; }
+            return Err(format!("{file} no longer has a compatible build. Scan again before upgrading."));
+        };
+        if new_hash.as_deref() == Some(hash.as_str()) { continue; }
+        if old.is_symlink() || !mod_links(&mc_dir(), &canon(old)).is_empty() {
+            return Err(format!("{file} is linked. Make it private before upgrading."));
         }
-        let staged = staging.join(&name);
-        swaps.push((old, staged.clone(), name.clone()));
-        jobs.push(async move {
-            download(&url, new_hash.as_deref(), &staged).await.map(|_| name.clone()).map_err(|e| format!("{name} ({e})"))
-        });
+        let staged = staging.0.join(format!("download-{}", jobs.len()));
+        swaps.push((old.clone(), staged.clone(), name.clone()));
+        changed.push((hash.clone(), version.clone()));
+        jobs.push(async move { download(&url, new_hash.as_deref(), &staged).await.map(|_| name) });
     }
-    let failed: Vec<String> =
-        in_chunks(jobs, p, done_label).await?.into_iter().filter_map(Result::err).collect();
-    if !failed.is_empty() {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(format!("Nothing changed — couldn't download {}", failed.join(", ")));
+    verify_mod_dependencies(&current, &changed, &removed, game, &loader).await?;
+    let names = in_chunks(jobs, p, done_label).await?.into_iter().collect::<CmdResult<Vec<_>>>()?;
+    launcher_closed()?;
+    if !same_mods(&mods, &current) {
+        return Err("Mods changed after the upgrade started. Try again.".into());
     }
+    let mut profiles = read_profiles()?;
+    let mut matching = profiles["profiles"].as_object_mut().into_iter().flat_map(|m| m.values_mut())
+        .filter(|profile| profile_dir(&mc_dir(), profile) == game_identity);
+    let profile = matching.next().ok_or("The launcher profile disappeared")?;
+    if matching.next().is_some() { return Err("Multiple launcher profiles now use this folder".into()); }
+    if profile["lastVersionId"].as_str().map(parse_version_id) != Some((loader, current_game)) {
+        return Err("The launcher profile changed during the upgrade. Scan again.".into());
+    }
+    profile["lastVersionId"] = json!(version_id);
 
     p.say("Swapping in the new mods");
-    // outside staging: if trashing fails below, the next upgrade mustn't wipe these
-    let replaced = dir.join(".mim").join(format!("replaced-mods-{}", uuid::Uuid::new_v4()));
-    let moves = match swap_mods(&mods, &replaced, &swaps) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!("Nothing changed — {e}"));
-        }
-    };
-    let saved = (|| {
-        let mut profiles = read_profiles()?;
-        let at = dir.to_string_lossy();
-        let profile = profiles["profiles"]
-            .as_object_mut()
-            .and_then(|m| m.values_mut().find(|p| p["gameDir"].as_str() == Some(at.as_ref())))
-            .ok_or("the launcher profile disappeared")?;
-        profile["lastVersionId"] = json!(version_id);
-        write_profiles(&profiles)
-    })();
-    if let Err(e) = saved {
+    let replaced = dir.join(format!(".mim-replaced-mods-{}", uuid::Uuid::new_v4()));
+    let moves = swap_mods_and_remove(&mods, &replaced, &swaps, &removed)?;
+    if let Err(e) = write_profiles(&profiles) {
         if undo_moves(&moves) {
             let _ = fs::remove_dir(&replaced);
+            return Err(e);
         }
-        let _ = fs::remove_dir_all(&staging);
-        return Err(format!("Nothing changed — {e}"));
+        return Err(format!("{e}. Some mods could not be restored automatically. See {}", replaced.display()));
     }
-    let _ = fs::remove_dir_all(&staging);
-    report.added.extend(swaps.into_iter().map(|(_, _, name)| name));
-
-    // the upgrade is done; a failure here only leaves old jars to clean up
-    let old_jars = moves.iter().map(|(_, to)| to).filter(|to| to.starts_with(&replaced));
-    for old in old_jars.chain(drop.iter()) {
-        trash::delete(old).map_err(|e| format!("Upgraded, but couldn't move an old mod to the Trash: {e}"))?;
+    report.added.extend(names);
+    if replaced.exists() && trash::delete(&replaced).is_err() {
+        report.skipped.push(format!("Previous jars kept in {}", replaced.display()));
     }
-    let _ = fs::remove_dir(&replaced);
     Ok(report)
 }
 
 /// Moves every old jar into `replaced`, then every staged jar into `mods`.
 /// All or nothing; returns the moves so a later failure can undo them.
+#[cfg(test)]
 fn swap_mods(mods: &Path, replaced: &Path, swaps: &[(PathBuf, PathBuf, String)]) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
-    let olds: Vec<&PathBuf> = swaps.iter().map(|(old, ..)| old).collect();
+    swap_mods_and_remove(mods, replaced, swaps, &[])
+}
+
+fn swap_mods_and_remove(
+    mods: &Path, replaced: &Path, swaps: &[(PathBuf, PathBuf, String)], removed: &[PathBuf],
+) -> CmdResult<Vec<(PathBuf, PathBuf)>> {
+    if swaps.is_empty() && removed.is_empty() { return Ok(vec![]); }
+    let olds: Vec<&PathBuf> = swaps.iter().map(|(old, ..)| old).chain(removed).collect();
+    let mut names = std::collections::HashSet::new();
+    for (_, _, new) in swaps {
+        if !names.insert(new.to_lowercase()) { return Err(format!("Two updates use the same filename: {new}")); }
+    }
     if let Some((.., n)) =
         swaps.iter().find(|(.., n)| mods.join(n).symlink_metadata().is_ok() && !olds.contains(&&mods.join(n)))
     {
         return Err(format!("another mod is already named {n}"));
     }
     fs::create_dir_all(replaced).map_err(err)?;
-    let steps = swaps
-        .iter()
-        .map(|(old, _, _)| (old.clone(), replaced.join(file_name(old))))
+    let steps = olds.into_iter()
+        .map(|old| (old.clone(), replaced.join(file_name(old))))
         .chain(swaps.iter().map(|(_, staged, n)| (staged.clone(), mods.join(n))));
     let mut moves = vec![];
     for (from, to) in steps {
@@ -5745,24 +6534,60 @@ fn canon(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn read_profiles_in(mc: &Path) -> CmdResult<Value> {
-    let p = mc.join("launcher_profiles.json");
-    if !p.exists() {
-        return Ok(json!({ "profiles": {}, "version": 3 }));
+const CLASSIC_PROFILES: &str = "launcher_profiles.json";
+const STORE_PROFILES: &str = "launcher_profiles_microsoft_store.json";
+
+fn profile_store(mc: &Path, windows: bool, classic_installed: bool) -> PathBuf {
+    let classic = mc.join(CLASSIC_PROFILES);
+    let store = mc.join(STORE_PROFILES);
+    let has_classic = classic.is_file();
+    let use_store = if store.is_file() { !classic_installed || !has_classic } else { !classic_installed && !has_classic };
+    if windows && use_store {
+        store
+    } else {
+        classic
     }
-    serde_json::from_str(&fs::read_to_string(&p).map_err(err)?).map_err(err)
+}
+
+fn launcher_profiles_path(mc: &Path) -> PathBuf {
+    profile_store(mc, cfg!(windows), cfg!(windows) && classic_launcher().is_file())
+}
+
+fn read_profiles_in(mc: &Path) -> CmdResult<Value> {
+    read_profiles_file(&launcher_profiles_path(mc))
+}
+
+fn read_profiles_file(path: &Path) -> CmdResult<Value> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(err),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({ "profiles": {}, "version": 3 })),
+        Err(e) => Err(err(e)),
+    }
 }
 
 /// Backs up the current file, then writes `v`.
 fn write_profiles_in(mc: &Path, v: &Value) -> CmdResult<()> {
-    let p = mc.join("launcher_profiles.json");
-    if p.exists() {
-        let dir = mc.join(".mim/profile-backups");
-        fs::create_dir_all(&dir).map_err(err)?;
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H.%M.%S");
-        fs::copy(&p, free_path(&dir, &format!("launcher_profiles-{stamp}.json"))).map_err(err)?;
+    write_profiles_file(mc, &launcher_profiles_path(mc), v)
+}
+
+fn write_profiles_file(mc: &Path, path: &Path, v: &Value) -> CmdResult<()> {
+    launcher_closed()?;
+    let bytes = serde_json::to_vec_pretty(v).map_err(err)?;
+    match fs::read(path) {
+        Ok(old) => {
+            if old == bytes {
+                return Ok(());
+            }
+            let dir = mc.join(".mim/profile-backups");
+            fs::create_dir_all(&dir).map_err(err)?;
+            let stamp = chrono::Local::now().format("%Y-%m-%d_%H.%M.%S");
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            write_atomic(&free_path(&dir, &format!("{name}-{stamp}.json")), &old).map_err(err)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
     }
-    fs::write(&p, serde_json::to_string_pretty(v).map_err(err)?).map_err(err)
+    write_atomic(path, &bytes).map_err(err)
 }
 
 fn profile_dir(mc: &Path, p: &Value) -> PathBuf {
@@ -5772,7 +6597,14 @@ fn profile_dir(mc: &Path, p: &Value) -> PathBuf {
     }
 }
 
+fn find_install_profile<'a>(profiles: &'a serde_json::Map<String, Value>, mc: &Path, folder: &Path) -> Option<&'a Value> {
+    let folder = canon(folder);
+    profiles.values().filter(|p| profile_dir(mc, p) == folder)
+        .max_by_key(|p| p["lastUsed"].as_str())
+}
+
 fn version_parent(mc: &Path, vid: &str) -> Option<String> {
+    if !valid_name(vid) { return None; }
     let text = fs::read_to_string(mc.join("versions").join(vid).join(format!("{vid}.json"))).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     v["inheritsFrom"].as_str().map(String::from)
@@ -5862,12 +6694,15 @@ fn move_profile_in(mc: &Path, id: &str) -> CmdResult<String> {
     if dir.starts_with(canon(&insts)) {
         return Err("already in installations/".into());
     }
-    let name = p["name"].as_str().unwrap_or("").replace('/', "-");
+    if file["profiles"].as_object().into_iter().flatten().any(|(key, profile)| key != id && profile_dir(mc, profile).starts_with(&dir)) {
+        return Err("Another launcher profile uses this folder. Change that profile's folder before moving it.".into());
+    }
+    let name = p["name"].as_str().unwrap_or("").replace(['/', '\\'], "-");
     let name = name.trim().trim_start_matches('.');
-    let name = if name.is_empty() { id } else { name };
+    let name = if new_inst_name(name).is_ok() { name } else { new_inst_name(id)? };
     let dest = (0..)
         .map(|n| insts.join(if n == 0 { name.to_string() } else { format!("{name} {n}") }))
-        .find(|d| !d.exists())
+        .find(|d| d.symlink_metadata().is_err())
         .unwrap();
     fs::create_dir_all(&insts).map_err(err)?;
     // ponytail: rename only, so a folder on another drive errors instead of copying
@@ -5893,7 +6728,7 @@ fn archive_profile_in(mc: &Path, id: &str) -> CmdResult<()> {
     let p = map.get(id).ok_or("no such profile")?.clone();
     let others: Vec<&Value> = map.iter().filter(|(k, _)| *k != id).map(|(_, v)| v).collect();
     let dir = profile_dir(mc, &p);
-    let shared = dir == canon(mc) || others.iter().any(|o| profile_dir(mc, o) == dir);
+    let shared = canon(mc).starts_with(&dir) || others.iter().any(|o| profile_dir(mc, o).starts_with(&dir));
 
     // ponytail: "latest-release" profiles aren't resolved; vanilla versions re-download anyway
     let lone_version = p["lastVersionId"].as_str().filter(|v| valid_name(v)).map(String::from).filter(|vid| {
@@ -5951,22 +6786,33 @@ fn restore_profile_in(mc: &Path, id: &str) -> CmdResult<()> {
         return Err("a profile with this id is back in the launcher already".into());
     }
     let dir = PathBuf::from(&record.game_dir);
-    if record.moved_dir {
-        if dir.exists() {
-            return Err(format!("something is already at {}", dir.display()));
+    let mut moves = vec![];
+    let result = (|| -> CmdResult<()> {
+        if record.moved_dir {
+            if dir.symlink_metadata().is_ok() {
+                return Err(format!("something is already at {}", dir.display()));
+            }
+            fs::create_dir_all(dir.parent().unwrap_or(mc)).map_err(err)?;
+            let src = arch.join("game");
+            fs::rename(&src, &dir).map_err(err)?;
+            moves.push((src, dir.clone()));
         }
-        fs::create_dir_all(dir.parent().unwrap_or(mc)).map_err(err)?;
-        fs::rename(arch.join("game"), &dir).map_err(err)?;
-    }
-    for v in &record.versions {
-        let dest = mc.join("versions").join(v);
-        if !dest.exists() {
-            fs::create_dir_all(mc.join("versions")).map_err(err)?;
-            let _ = fs::rename(arch.join("versions").join(v), dest);
+        for v in &record.versions {
+            if !valid_name(v) { return Err("Invalid archived version".into()); }
+            let dest = mc.join("versions").join(v);
+            if !dest.exists() {
+                fs::create_dir_all(mc.join("versions")).map_err(err)?;
+                let src = arch.join("versions").join(v);
+                fs::rename(&src, &dest).map_err(err)?;
+                moves.push((src, dest));
+            }
         }
+        file["profiles"][id] = record.profile;
+        write_profiles_in(mc, &file)
+    })();
+    if let Err(e) = result {
+        return Err(if undo_moves(&moves) { e } else { format!("{e}. Some files couldn't be moved back into the archive.") });
     }
-    file["profiles"][id] = record.profile;
-    write_profiles_in(mc, &file)?;
     // only empties go; anything left over (a version that came back meanwhile) stays
     let _ = fs::remove_file(arch.join("archive.json"));
     let _ = fs::remove_dir(arch.join("versions"));
@@ -6153,7 +6999,7 @@ fn delete_archived_profile_in(mc: &Path, id: &str) -> CmdResult<()> {
 
 /// The launcher rewrites launcher_profiles.json when it quits, undoing edits.
 fn launcher_running() -> bool {
-    std::env::var_os(MC_DIR_ENV).is_none() // a sample folder isn't the launcher's
+    !cfg!(test) && std::env::var_os(MC_DIR_ENV).is_none() // a sample folder isn't the launcher's
         && if cfg!(windows) {
             command("tasklist").args(["/NH", "/FO", "CSV"]).output().is_ok_and(|o| {
                 let out = String::from_utf8_lossy(&o.stdout).to_lowercase();
@@ -6186,30 +7032,35 @@ fn list_profiles() -> CmdResult<ProfilesOverview> {
 
 #[tauri::command(async)]
 fn relink_profile(id: String, dir: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     relink_profile_in(&mc_dir(), &id, Path::new(&dir))
 }
 
 #[tauri::command(async)]
 fn move_profile(id: String) -> CmdResult<String> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     move_profile_in(&mc_dir(), &id)
 }
 
 #[tauri::command(async)]
 fn archive_profile(id: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     archive_profile_in(&mc_dir(), &id)
 }
 
 #[tauri::command(async)]
 fn restore_profile(id: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     restore_profile_in(&mc_dir(), &id)
 }
 
 #[tauri::command(async)]
 fn set_profile_icon(id: String, image_path: Option<String>) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     launcher_closed()?;
     set_profile_icon_in(&mc_dir(), &id, image_path.as_deref().map(Path::new))
 }
@@ -6217,12 +7068,83 @@ fn set_profile_icon(id: String, image_path: Option<String>) -> CmdResult<()> {
 // the archive isn't the launcher's file, so this works while it's open
 #[tauri::command(async)]
 fn delete_archived_profile(id: String) -> CmdResult<()> {
+    let _guard = try_profile_write()?;
     delete_archived_profile_in(&mc_dir(), &id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_one_nested_link_preserves_its_siblings() {
+        let root = temp_root("nested-switch");
+        let old = root.join("old");
+        let new = root.join("new");
+        let inst = root.join("instance");
+        for path in [&old, &new, &inst] {
+            fs::create_dir_all(path).unwrap();
+        }
+        fs::write(old.join("chosen.txt"), "old").unwrap();
+        fs::write(old.join("sibling.txt"), "keep").unwrap();
+        fs::write(new.join("chosen.txt"), "new").unwrap();
+        symlink(&old, inst.join("config")).unwrap();
+        link_entries(&inst, &[(new.join("chosen.txt"), "config/chosen.txt".into())], true).unwrap();
+        assert_eq!(fs::read(inst.join("config/chosen.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(inst.join("config/sibling.txt")).unwrap(), b"keep");
+        assert_eq!(fs::read(old.join("chosen.txt")).unwrap(), b"old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detach_keeps_the_original_link_when_copy_fails() {
+        let root = temp_root("failed-detach");
+        let original = root.join("original");
+        let link = root.join("link");
+        fs::create_dir_all(&original).unwrap();
+        fs::write(original.join("readable"), "keep").unwrap();
+        symlink(original.join("missing-target"), original.join("missing")).unwrap();
+        symlink(&original, &link).unwrap();
+        assert!(detach(&[link.clone()], true).is_err());
+        assert!(links_to(&link, &original));
+        assert_eq!(fs::read(link.join("readable")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_profile_stores_match_the_installed_launcher() {
+        let root = temp_root("profile-store");
+        let classic = root.join(CLASSIC_PROFILES);
+        let store = root.join(STORE_PROFILES);
+        assert_eq!(profile_store(&root, true, false), store);
+        fs::write(&store, "{}").unwrap();
+        assert_eq!(profile_store(&root, true, true), store);
+        fs::write(&classic, "{}").unwrap();
+        assert_eq!(profile_store(&root, true, true), classic);
+        assert_eq!(profile_store(&root, true, false), store);
+        fs::remove_file(&store).unwrap();
+        assert_eq!(profile_store(&root, true, false), classic);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn world_backup_preserves_deep_files_and_an_older_copy_on_failure() {
+        let root = temp_root("deep-world");
+        let world = root.join("world");
+        let deep = (0..30).fold(world.clone(), |p, _| p.join("depth"));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("keep.dat"), "keep").unwrap();
+        let backup = root.join("world.zip");
+        zip_dir(&world, &backup).unwrap();
+        let archive = zip::ZipArchive::new(fs::File::open(&backup).unwrap()).unwrap();
+        assert!(archive.file_names().any(|name| name.unwrap().ends_with("/keep.dat")));
+        drop(archive);
+        let previous = fs::read(&backup).unwrap();
+        symlink(&world, deep.join("cycle")).unwrap();
+        assert!(zip_dir(&world, &backup).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), previous);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn standard_dest_strips_name_and_version() {
@@ -6239,7 +7161,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let (odd, dat) = (root.join("mod.config"), root.join("servers.dat"));
         fs::write(&odd, "a=1\n").unwrap();
-        let s = Server { name: "Hi".into(), ip: "x".into(), icon: None, accept_textures: None, hidden: false };
+        let s = Server { name: "Hi".into(), ip: "x".into(), icon: None, accept_textures: None, hidden: false, original_nbt: None };
         fs::write(&dat, servers_nbt(&[s])).unwrap();
         assert!(is_text_config(&odd) && !is_nbt(&odd));
         assert!(!is_text_config(&dat) && is_nbt(&dat));
@@ -6275,11 +7197,60 @@ mod tests {
         assert!(!b.windows(4).any(|w| w == "😀".as_bytes()) && b.windows(2).any(|w| w == [0xC0, 0x80]));
     }
 
+    #[test]
+    fn nbt_view_separates_snbt_from_text() {
+        let mut raw = vec![10, 0, 0, 1];
+        nbt_put_str(&mut raw, "byte");
+        raw.extend([1, 8]);
+        nbt_put_str(&mut raw, "text");
+        nbt_put_str(&mut raw, "1b");
+        raw.push(0);
+        let view = nbt_view(&raw).unwrap();
+        assert_eq!(view["byte"], "1b");
+        assert_eq!(view["text"], "\"1b\"");
+    }
+
+    #[test]
+    fn scoped_resolve_and_donor_snapshots_keep_distinct_files() {
+        let root = temp_root("resolve");
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+        let parent = root.join("standards/PvP");
+        let version = parent.join("1.21.10");
+        fs::create_dir_all(&version).unwrap();
+        let global = parent.join("options.txt");
+        let scoped = version.join("options.txt");
+        fs::write(&global, "mode:global").unwrap();
+        fs::write(&scoped, "mode:scoped").unwrap();
+        let sources = diff_sources("options.txt".into(), Some("PvP/1.21.10/options.txt".into())).unwrap();
+        assert_eq!(sources[0].kind, "entry");
+        assert_eq!(Path::new(&sources[0].path), scoped);
+        let whole = |path: &Path, other: &Path| MergeDraft {
+            path: path.to_string_lossy().into(),
+            other_path: other.to_string_lossy().into(),
+            whole: true,
+            text: String::new(),
+            take: None,
+            skip: None,
+            lists: None,
+            seen: [fs::read_to_string(path).unwrap(), fs::read_to_string(other).unwrap()],
+        };
+        let a = prepare_merge(whole(&global, &scoped)).unwrap();
+        let b = prepare_merge(whole(&scoped, &global)).unwrap();
+        write_atomic(&a.path, &a.merged).unwrap();
+        write_atomic(&b.path, &b.merged).unwrap();
+        assert_eq!(fs::read_to_string(&global).unwrap(), "mode:scoped");
+        assert_eq!(fs::read_to_string(&scoped).unwrap(), "mode:global");
+        assert!(write_config(scoped.to_string_lossy().into(), "bad".into(), Some("stale".into())).is_err());
+        assert_eq!(fs::read_to_string(&scoped).unwrap(), "mode:global");
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // throwaway temp folder, never the real minecraft dir
     #[test]
     fn nbt_merge_keeps_zlib() {
         use std::io::Write;
-        let s = Server { name: "A".into(), ip: "x".into(), icon: None, accept_textures: None, hidden: false };
+        let s = Server { name: "A".into(), ip: "x".into(), icon: None, accept_textures: None, hidden: false, original_nbt: None };
         let z = |b: &[u8]| {
             let mut e = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
             e.write_all(b).unwrap();
@@ -6290,7 +7261,8 @@ mod tests {
         let (a, b) = (root.join("a.dat"), root.join("b.dat"));
         fs::write(&a, z(&servers_nbt(&[s.clone()]))).unwrap();
         fs::write(&b, z(&servers_nbt(&[Server { ip: "y".into(), ..s }]))).unwrap();
-        fs::write(&a, nbt_merge(&a, &b, &[], &[], &[("servers".into(), vec![(0, 0), (1, 0)])]).unwrap()).unwrap();
+        let (mine, theirs) = (fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        fs::write(&a, nbt_merge(&mine, &theirs, &[], &[], &[("servers".into(), vec![(0, 0), (1, 0)])]).unwrap()).unwrap();
         let (packed, raw) = nbt_bytes(&a).unwrap();
         assert_eq!(packed, Packed::Zlib);
         assert_eq!(nbt_root(&raw).unwrap()["servers"].as_array().unwrap().len(), 2);
@@ -6300,7 +7272,7 @@ mod tests {
     // throwaway temp folder, never the real minecraft dir
     #[test]
     fn nbt_list_keeps_picked_items() {
-        let srv = |ip: &str| Server { name: ip.into(), ip: ip.into(), icon: None, accept_textures: None, hidden: false };
+        let srv = |ip: &str| Server { name: ip.into(), ip: ip.into(), icon: None, accept_textures: None, hidden: false, original_nbt: None };
         let root = std::env::temp_dir().join(format!("mim-join-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let (a, b) = (root.join("a.dat"), root.join("b.dat"));
@@ -6308,7 +7280,8 @@ mod tests {
         fs::write(&b, servers_nbt(&[srv("y"), srv("z")])).unwrap();
         // keep x, drop y, add their z
         let lists = [("servers".to_string(), vec![(0, 0), (1, 1)])];
-        fs::write(&a, nbt_merge(&a, &b, &[], &[], &lists).unwrap()).unwrap();
+        let (mine, theirs) = (fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        fs::write(&a, nbt_merge(&mine, &theirs, &[], &[], &lists).unwrap()).unwrap();
         let ips: Vec<String> = read_servers(&a).into_iter().map(|s| s.ip).collect();
         assert_eq!(ips, ["x", "z"]);
         let _ = fs::remove_dir_all(&root);
@@ -6341,7 +7314,8 @@ mod tests {
         let (a, b) = (root.join("a.dat"), root.join("b.dat"));
         fs::write(&a, level(0, 1, "mine")).unwrap();
         fs::write(&b, level(1, 2, "theirs")).unwrap();
-        let out = nbt_merge(&a, &b, &["Data.GameType".into(), "Data.a.b".into()], &["Data.Seed".into()], &[]).unwrap();
+        let (mine, theirs) = (fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        let out = nbt_merge(&mine, &theirs, &["Data.GameType".into(), "Data.a\\.b".into()], &["Data.Seed".into()], &[]).unwrap();
         fs::write(&a, &out).unwrap();
         let (gz, raw) = nbt_bytes(&a).unwrap();
         let d = &nbt_root(&raw).unwrap()["Data"];
@@ -6349,7 +7323,7 @@ mod tests {
         assert_eq!((d["GameType"].as_i64(), d["a.b"].as_str(), d.get("Seed")), (Some(1), Some("theirs"), None));
         // nothing picked: byte-for-byte the same NBT
         let before = nbt_bytes(&b).unwrap().1;
-        fs::write(&b, nbt_merge(&b, &a, &[], &[], &[]).unwrap()).unwrap();
+        fs::write(&b, nbt_merge(&theirs, &fs::read(&a).unwrap(), &[], &[], &[]).unwrap()).unwrap();
         assert_eq!(nbt_bytes(&b).unwrap().1, before);
         let _ = fs::remove_dir_all(&root);
     }
@@ -6420,6 +7394,7 @@ mod tests {
     #[test]
     fn scan_compares_copies_and_adopt_keeps_one() {
         let root = std::env::temp_dir().join(format!("mim-scan-{}", uuid::Uuid::new_v4()));
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         let (a, b, std) = (root.join("a"), root.join("b"), root.join("standards/Linked"));
         for d in [a.join("config/fabric"), b.join("config"), a.join("saves/W1"), root.join("saves/W0"), std.clone()] {
             fs::create_dir_all(d).unwrap();
@@ -6974,6 +7949,7 @@ mod tests {
                 icon: Some("aWNvbg==".into()),
                 accept_textures: Some(1),
                 hidden: false,
+                original_nbt: None,
             },
             Server {
                 name: "Local".into(),
@@ -6981,6 +7957,7 @@ mod tests {
                 icon: None,
                 accept_textures: None,
                 hidden: true,
+                original_nbt: None,
             },
         ];
         let p = std::env::temp_dir().join(format!("mim-servers-{}.dat", uuid::Uuid::new_v4()));
@@ -6995,7 +7972,7 @@ mod tests {
     fn archives_servers_and_reorders_without_losing_the_backup() {
         let dir = std::env::temp_dir().join(format!("mim-archive-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let srv = |n: &str| Server { name: n.into(), ip: format!("{n}.net"), icon: None, accept_textures: None, hidden: false };
+        let srv = |n: &str| Server { name: n.into(), ip: format!("{n}.net"), icon: None, accept_textures: None, hidden: false, original_nbt: None };
         let (a, b, c) = (srv("a"), srv("b"), srv("c"));
         fs::write(dir.join("servers.dat"), servers_nbt(&[a.clone(), b.clone(), c.clone()])).unwrap();
 
@@ -7101,7 +8078,7 @@ mod tests {
         fs::create_dir_all(&inst).unwrap();
         let profile = json!({"profiles": {"t": {"gameDir": inst.to_string_lossy(), "lastVersionId": "1.21.1"}}});
         fs::write(root.join("launcher_profiles.json"), profile.to_string()).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         let links = ["https://modrinth.com/resourcepack/faithful-32x".to_string(), "https://modrinth.com/mod/sodium".to_string()];
         let r = tauri::async_runtime::block_on(import_in(&links, "Test", Some("resourcepack"), &Progress::new(None))).unwrap();
         assert_eq!(r.added.len(), 1, "{r:?}");
@@ -7120,7 +8097,7 @@ mod tests {
         fs::create_dir_all(&inst).unwrap();
         let profile = json!({"profiles": {"t": {"gameDir": inst.to_string_lossy(), "lastVersionId": "fabric-loader-0.16.14-1.21.1"}}});
         fs::write(root.join("launcher_profiles.json"), profile.to_string()).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
 
         // Mod Menu requires Fabric API and Placeholder API, which should come along
         let r = tauri::async_runtime::block_on(import_in(&["https://modrinth.com/mod/modmenu".into()], "Test", None, &Progress::new(None))).unwrap();
@@ -7147,9 +8124,15 @@ mod tests {
         let u = tauri::async_runtime::block_on(update_in("Test", &Progress::new(None))).unwrap();
         assert!(u.added.iter().any(|n| n.starts_with("sodium")) && !inst.join("mods/sodium-old.jar").exists(), "{u:?}");
 
-        // a modpack: files from the index plus its overrides
-        let r = tauri::async_runtime::block_on(import_in(&["https://modrinth.com/modpack/fabulously-optimized".into()], "Test", None, &Progress::new(None))).unwrap();
-        assert!(r.added.len() > 10 && inst.join("config").is_dir(), "{:?}", r.skipped);
+        // A modpack gets a private installation, so its own versions do not
+        // conflict with the mods already installed above.
+        let pack = root.join("installations/Pack");
+        fs::create_dir_all(&pack).unwrap();
+        let mut profiles = read_profiles().unwrap();
+        profiles["profiles"]["pack"] = json!({"gameDir": pack, "lastVersionId": "fabric-loader-0.16.14-1.21.1"});
+        write_profiles(&profiles).unwrap();
+        let r = tauri::async_runtime::block_on(import_in(&["https://modrinth.com/modpack/fabulously-optimized".into()], "Pack", None, &Progress::new(None))).unwrap();
+        assert!(r.added.len() > 10 && pack.join("config").is_dir(), "{:?}", r.skipped);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -7162,7 +8145,7 @@ mod tests {
         fs::create_dir_all(inst.join("mods")).unwrap();
         let profile = json!({"profiles": {"t": {"gameDir": inst.to_string_lossy(), "lastVersionId": "fabric-loader-0.16.14-1.20.1"}}});
         fs::write(root.join("launcher_profiles.json"), profile.to_string()).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         tauri::async_runtime::block_on(import_in(&["sodium".into()], "Old", None, &Progress::new(None))).unwrap();
         fs::write(inst.join("mods/homemade.jar"), b"not on modrinth").unwrap();
 
@@ -7172,7 +8155,7 @@ mod tests {
         let t = scan.targets.iter().find(|t| t.game == "1.21.1").expect("1.21.1 offered");
         assert!(t.loader_ok && t.missing.is_empty(), "{:?}", t.missing);
 
-        let r = tauri::async_runtime::block_on(upgrade_in("Old", "1.21.1", &["homemade.jar".into()], &Progress::new(None))).unwrap();
+        let r = tauri::async_runtime::block_on(upgrade_in("Old", "1.21.1", &["homemade.jar".into()], &[], &scan.revision, &Progress::new(None))).unwrap();
         assert!(r.added.iter().any(|n| n.starts_with("sodium")) && r.skipped == ["homemade.jar"], "{r:?}");
         let files: Vec<_> = fs::read_dir(inst.join("mods")).unwrap().flatten().map(|e| file_name(&e.path())).filter(|n| n.ends_with(".jar")).collect();
         assert!(files.len() == 1 && files[0].contains("1.21"), "{files:?}");
@@ -7194,7 +8177,7 @@ mod tests {
         fs::write(std.join(LINKS_FILE), r#"{"installations":["Old","Other"]}"#).unwrap();
         let profile = json!({"profiles": {"t": {"name": "Old", "gameDir": inst.to_string_lossy(), "lastVersionId": "1.21.1"}}});
         fs::write(root.join("launcher_profiles.json"), profile.to_string()).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
 
         assert!(rename_installation("Old".into(), "Shared".into()).is_err());
         rename_installation("Old".into(), " New ".into()).unwrap();
@@ -7256,7 +8239,11 @@ mod tests {
         set_packs_in(&game, &["A.zip".into(), "B.zip".into()]).unwrap();
         assert_eq!(pack_order(&game), ["vanilla", "fabric", "file/B.zip", "file/A.zip"]);
         let text = fs::read_to_string(game.join("options.txt")).unwrap();
-        assert!(text.contains("fov:0.5") && text.contains("incompatibleResourcePacks:[]"), "{text}");
+        assert!(text.contains("fov:0.5") && text.contains("incompatibleResourcePacks:[\"file/B.zip\"]"), "{text}");
+        let bad = b"resourcePacks:\xff\n";
+        fs::write(game.join("options.txt"), bad).unwrap();
+        assert!(set_packs_in(&game, &["C.zip".into()]).is_err());
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), bad);
         fs::remove_dir_all(&game).unwrap();
     }
 
@@ -7294,7 +8281,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mim-forge-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("installations")).unwrap();
         fs::write(root.join("launcher_profiles.json"), r#"{"profiles":{}}"#).unwrap();
-        std::env::set_var(MC_DIR_ENV, &root);
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
         let spec = InstallSpec {
             name: "Forgey".into(),
             game_version: game.into(),
@@ -7552,6 +8539,11 @@ mod tests {
         toggle_entry(&root, entry_inside(&root, &off).unwrap()).unwrap();
         assert!(std.join("x.jar").is_file() && a.join("x.jar").exists() && b.join("x.jar").exists());
 
+        // Toggling the Standard's original reaches the same linked consumers.
+        toggle_entry(&root, std.join("x.jar")).unwrap();
+        assert!(a.join("x.jar.disabled").exists() && b.join("x.jar.disabled").exists());
+        toggle_entry(&root, std.join("x.jar.disabled")).unwrap();
+
         // a link 0.1.3 turned off alone comes back without touching the original
         fs::rename(a.join("x.jar"), a.join("x.jar.disabled")).unwrap();
         let alone = a.join("x.jar.disabled");
@@ -7633,18 +8625,115 @@ mod tests {
     }
 
     #[test]
+    fn server_round_trip_preserves_opaque_tags_and_refuses_damaged_lists() {
+        let root = temp_root("server-extra");
+        let cur = root.join("servers.dat");
+        let old = root.join("servers.dat_old");
+        let metadata = Tag::Compound(vec![(b"acceptedCodeOfConduct".to_vec(), Tag::Raw(3, 42i32.to_be_bytes().to_vec()))]);
+        let mut raw = vec![];
+        nbt_write(&mut raw, &metadata);
+        let s = Server {
+            name: "Old".into(), ip: "local".into(), icon: None, accept_textures: None, hidden: true,
+            original_nbt: Some(base64::engine::general_purpose::STANDARD.encode(raw)),
+        };
+        let original = servers_nbt(&[s]);
+        fs::write(&cur, &original).unwrap();
+        let mut servers = read_servers(&cur);
+        servers[0].name = "New".into();
+        store_servers(&root, &servers).unwrap();
+        let raw = fs::read(&cur).unwrap();
+        let parsed = nbt_root(&raw).unwrap();
+        assert_eq!(parsed["servers"][0]["acceptedCodeOfConduct"], 42);
+        assert_eq!(parsed["servers"][0]["hidden"], 1);
+
+        fs::write(&cur, b"damaged").unwrap();
+        assert!(store_servers(&root, &servers).is_err());
+        assert_eq!(fs::read(&old).unwrap(), original);
+        restore_servers_in(&root).unwrap();
+        assert_eq!(fs::read(&cur).unwrap(), original);
+        assert_eq!(fs::read(&old).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn server_backup_replaces_a_link_without_touching_its_target() {
+        let root = temp_root("server-backup-link");
+        let shared = root.join("shared.dat");
+        let old = root.join("servers.dat_old");
+        let cur = root.join("servers.dat");
+        let s = |name: &str| Server {
+            name: name.into(), ip: "local".into(), icon: None, accept_textures: None, hidden: false, original_nbt: None,
+        };
+        let original = servers_nbt(&[s("Shared")]);
+        fs::write(&shared, &original).unwrap();
+        symlink(&shared, &old).unwrap();
+        let private = servers_nbt(&[s("Private")]);
+        fs::write(&cur, &private).unwrap();
+        store_servers(&root, &[s("Edited")]).unwrap();
+        assert_eq!(fs::read(&shared).unwrap(), original);
+        assert_eq!(fs::read(&old).unwrap(), private);
+        assert!(!old.is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn modpack_layers_and_existing_data_are_preserved() {
+        use std::io::Write;
+        let root = temp_root("pack-transaction");
+        let pack = root.join("pack.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&pack).unwrap());
+        for (name, data) in [
+            ("modrinth.index.json", r#"{"files":[]}"#),
+            ("client-overrides/config/a.txt", "client"),
+            ("overrides/config/a.txt", "general"),
+            ("overrides/config/b.txt", "other"),
+        ] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let game = root.join("instance");
+        fs::create_dir(&game).unwrap();
+        let (_, layers) = read_pack_layers(&pack, &root).unwrap();
+        let inputs = layers.into_values().flatten().collect();
+        fs::create_dir(game.join("config")).unwrap();
+        fs::write(game.join("config/b.txt"), "keep").unwrap();
+        assert!(publish_pack(&game, &inputs).is_err());
+        assert!(!game.join("config/a.txt").exists());
+        assert_eq!(fs::read_to_string(game.join("config/b.txt")).unwrap(), "keep");
+        fs::remove_file(game.join("config/b.txt")).unwrap();
+        publish_pack(&game, &inputs).unwrap();
+        assert_eq!(fs::read_to_string(game.join("config/a.txt")).unwrap(), "client");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_upgrade_excludes_older_releases() {
+        let manifest = || [("future", "release"), ("snapshot", "snapshot"), ("old", "release")]
+            .into_iter().map(|(id, kind)| GameVersion { id: id.into(), kind: kind.into() }).collect();
+        assert_eq!(newer_releases(manifest(), "snapshot").unwrap(), ["future"]);
+        assert!(newer_releases(manifest(), "unknown").is_err());
+    }
+
+    #[test]
     fn server_restore_keeps_the_link() {
         let root = temp_root("servers");
         let (inst, std) = (root.join("inst"), root.join("std"));
         fs::create_dir_all(&inst).unwrap();
         fs::create_dir_all(&std).unwrap();
-        fs::write(std.join("servers.dat"), "now").unwrap();
+        let make_list = |name: &str| servers_nbt(&[Server {
+            name: name.into(), ip: "local".into(), icon: None, accept_textures: None,
+            hidden: false, original_nbt: None,
+        }]);
+        let now = make_list("now");
+        let before = make_list("before");
+        fs::write(std.join("servers.dat"), &now).unwrap();
         symlink(std.join("servers.dat"), inst.join("servers.dat")).unwrap();
-        fs::write(inst.join("servers.dat_old"), "before").unwrap();
+        fs::write(inst.join("servers.dat_old"), &before).unwrap();
         restore_servers_in(&inst).unwrap();
         assert!(inst.join("servers.dat").is_symlink());
-        assert_eq!(fs::read_to_string(std.join("servers.dat")).unwrap(), "before");
-        assert_eq!(fs::read_to_string(inst.join("servers.dat_old")).unwrap(), "now");
+        assert_eq!(fs::read(std.join("servers.dat")).unwrap(), before);
+        assert_eq!(fs::read(inst.join("servers.dat_old")).unwrap(), now);
         assert!(!inst.join("servers.dat_mim_swap").exists() && !std.join("servers.dat_mim_swap").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -7786,6 +8875,7 @@ pub fn run() {
             list_items,
             adopt_text,
             scan_linkables,
+            link_target_revision,
             adopt_file,
             set_custom_icon,
             delete_installation,

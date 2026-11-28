@@ -5,6 +5,7 @@ type Format = "flat" | "json" | "nested";
 interface Parsed {
   map: Map<string, string>;
   format: Format;
+  root?: Record<string, unknown>;
 }
 
 export interface Comparison {
@@ -33,37 +34,60 @@ export const sameValue = (a?: string, b?: string) =>
   a === b ||
   (a !== undefined && b !== undefined && NUM.test(a) && NUM.test(b) && a.replace(/\.0+$/, "") === b.replace(/\.0+$/, ""));
 
-const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+class JsonNumber {
+  constructor(readonly text: string) {}
+}
 
-/** Marks a number kept as its own text (see jparse). */
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v) && !(v instanceof JsonNumber);
+
+export const hasOwn = (o: object, key: string) => Object.prototype.hasOwnProperty.call(o, key);
+
 const MARK = "\u0001";
-const unmark = (json: string) => json.replace(/"\\u0001([-+.\deE]*)"/g, "$1");
 const BOM = /^\uFEFF/;
+const JSON_TOKENS = /"(?:[^"\\]|\\.)*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+const JSON_STRINGS = /"(?:[^"\\]|\\.)*"/g;
+const isKey = (token: string, at: number, text: string) => /^\s*:/.test(text.slice(at + token.length));
 
-/** JSON.parse that keeps each number's own text, so 1.0 and big ints survive a rewrite. */
+/** Keep numbers as typed tokens with their original spelling and full precision. */
 export function jparse(text: string): unknown {
   return JSON.parse(
-    text.replace(BOM, "").replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g, (m) =>
-      m[0] === '"' ? m : `"\\u0001${m}"`
-    )
+    text.replace(BOM, "").replace(JSON_TOKENS, (token, at, source) => {
+      if (token[0] !== '"') return JSON.stringify(MARK + token);
+      if (isKey(token, at, source)) return token;
+      const value = JSON.parse(token) as string;
+      return value.startsWith(MARK) ? JSON.stringify(MARK + value) : token;
+    }),
+    (_, value) => {
+      if (typeof value !== "string" || !value.startsWith(MARK)) return value;
+      return value.startsWith(MARK + MARK) ? value.slice(1) : new JsonNumber(value.slice(1));
+    }
   );
 }
 
+function serialize(value: unknown, indent: string | number | undefined, sorted: boolean): string {
+  return JSON.stringify(value, (_, v) => {
+    if (v instanceof JsonNumber) return MARK + v.text;
+    if (typeof v === "string" && v.startsWith(MARK)) return MARK + v;
+    if (sorted && isObj(v)) return Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    return v;
+  }, indent).replace(JSON_STRINGS, (token, at, source) => {
+    if (!token.startsWith('"\\u0001') || isKey(token, at, source)) return token;
+    const value = (JSON.parse(token) as string).slice(1);
+    return value.startsWith(MARK) ? JSON.stringify(value) : value;
+  });
+}
+
 /** JSON text of a jparse value, numbers as they were. */
-export const jstr = (v: unknown, indent?: string | number) => unmark(JSON.stringify(v, null, indent));
+export const jstr = (v: unknown, indent?: string | number) => serialize(v, indent, false);
+export const canon = (v: unknown, indent?: number) => serialize(v, indent, true);
+export const leafText = (v: unknown) => typeof v === "string" ? v : canon(v);
 
-/** A leaf as text: strings as they are, numbers as written, the rest as sorted JSON. */
-export const leafText = (v: unknown) => (typeof v === "string" ? (v.startsWith(MARK) ? v.slice(1) : v) : canon(v));
-
-/** JSON with every object's keys sorted, so field order isn't a difference. */
-export const canon = (v: unknown, indent?: number) =>
-  unmark(
-    JSON.stringify(
-      v,
-      (_, x) => (isObj(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x),
-      indent
-    )
-  );
+/** Dots separate settings, with literal dots and backslashes escaped. */
+const jsonPath = (at: string, key: string): string => {
+  const segment = key ? key.replace(/[.\\]/g, (c) => "\\" + c) : "\\0";
+  return at ? `${at}.${segment}` : segment;
+};
 
 /** One item of a list setting: its version in each file that has it. */
 export interface Item {
@@ -118,27 +142,34 @@ export function itemsOf(key: string, a: unknown[], b: unknown[], dest: string): 
   return out.map((it, n) => ({ ...it, id: `${key}#${n}` }));
 }
 
-/** Null: not JSON. False: JSON, but not comparable as settings. */
+/** Null means invalid JSON. False means a valid non-object root. */
 function parseJson(text: string): Parsed | null | false {
-  let root: unknown;
   try {
-    root = jparse(text);
+    const root = jparse(text);
+    return isObj(root) ? { map: new Map(), format: "json", root } : false;
   } catch {
     return null;
   }
-  if (!isObj(root)) return false;
-  const map = new Map<string, string>();
-  let clash = false;
-  const walk = (o: Record<string, unknown>, at: string) => {
-    for (const [k, v] of Object.entries(o)) {
-      const p = at ? `${at}.${k}` : k;
-      if (isObj(v) && Object.keys(v).length) walk(v, p);
-      else if (map.has(p)) clash = true; // {"a":{"b":1},"a.b":2}: two settings, one name
-      else map.set(p, leafText(v));
+}
+
+function jsonMaps(roots: Record<string, unknown>[]): Map<string, string>[] {
+  const maps = roots.map(() => new Map<string, string>());
+  function walk(objs: (Record<string, unknown> | undefined)[], at: string) {
+    for (const key of new Set(objs.flatMap((o) => o ? Object.keys(o) : []))) {
+      const path = jsonPath(at, key);
+      const values = objs.map((o) => o && hasOwn(o, key) ? o[key] : undefined);
+      const present = values.filter((v) => v !== undefined);
+      if (present.every(isObj) && present.some((v) => Object.keys(v).length)) {
+        walk(values as (Record<string, unknown> | undefined)[], path);
+      } else {
+        values.forEach((v, i) => {
+          if (v !== undefined) maps[i].set(path, canon(v));
+        });
+      }
     }
-  };
-  walk(root, "");
-  return clash ? false : { map, format: "json" };
+  }
+  walk(roots, "");
+  return maps;
 }
 
 /** Drops a trailing comment, leaving anything inside quotes alone. */
@@ -157,6 +188,8 @@ function stripComment(line: string, mark: string) {
 
 const KEY = /^("[^"]*"|'[^']*'|[^=:]+?)\s*[:=]\s*(.*)$/;
 const unquote = (s: string) => s.replace(/^(["'])(.*)\1$/, "$2");
+const ignorable = (line: string, dest: string) =>
+  !line || (/\.properties$/i.test(dest) ? /^[#!]/.test(line) : /^([#;!]|\/\/)/.test(line));
 
 /** Pretty-printed json5, toml, .properties, options.txt… one setting per line. */
 function parseLines(text: string, dest: string): Parsed | null {
@@ -185,8 +218,8 @@ function parseLines(text: string, dest: string): Parsed | null {
       continue;
     }
     if (mark) l = stripComment(l, mark).trim();
-    if (!l || /^([#;!]|\/\/)/.test(l)) continue;
-    l = l.replace(/,$/, "").trim();
+    if (ignorable(l, dest)) continue;
+    if (mark === "//") l = l.replace(/,$/, "").trim();
     if (list) {
       if (/^[\]}]/.test(l)) list.depth--;
       if (/[[{]$/.test(l)) list.depth++;
@@ -213,20 +246,24 @@ function parseLines(text: string, dest: string): Parsed | null {
     }
     const m = KEY.exec(l);
     if (!m) return null;
-    const key = unquote(m[1].trim());
+    const rawKey = m[1].trim();
+    if (/\.properties$/i.test(dest) && /[\\\s]/.test(rawKey)) return null;
+    const key = mark ? unquote(rawKey) : rawKey;
     if (m[2] === "{") {
       stack.push(key);
       nested = true;
     } else if (m[2] === "[") {
       list = { key, depth: 1, parts: ["["] };
       nested = true;
-    } else if (!put(key, unquote(m[2]))) return null;
+    } else if (!put(key, m[2])) return null;
   }
   if (list || stack.length || !map.size) return null;
   return { map, format: nested || mark === "//" ? "nested" : "flat" };
 }
 
 const parse = (text: string, dest: string) => {
+  if (/\.ya?ml$/i.test(dest)) return null;
+
   text = text.replace(BOM, "");
   const json = /\.json$/i.test(dest) || text.trimStart().startsWith("{") ? parseJson(text) : null;
   return json === false ? null : (json ?? parseLines(text, dest));
@@ -242,7 +279,9 @@ export function compare(texts: (string | null)[], dest: string): Comparison {
   const parsed = texts.map((t) => (t == null ? null : parse(t, dest)));
   if (parsed.some((p) => !p)) return unknown;
   const ps = parsed as Parsed[];
-  const maps = ps.map((p) => p.map);
+  if (!ps.length || ps.some((p) => p.format !== ps[0].format)) return unknown;
+  if (ps[0].format === "flat" && texts.some((text) => /(^|\n)[ \t]+[^ \t\r\n#;!]|\\\r?\n/.test(text!))) return unknown;
+  const maps = ps[0].format === "json" ? jsonMaps(ps.map((p) => p.root!)) : ps.map((p) => p.map);
   const all = [...new Set(maps.flatMap((m) => [...m.keys()]))].filter((k) => !isVersionKey(k, dest));
   const distinct = (k: string) => {
     const vals: string[] = [];
@@ -257,7 +296,7 @@ export function compare(texts: (string | null)[], dest: string): Comparison {
   const superset = conflicts.length ? -1 : maps.findIndex((m) => all.every((k) => m.has(k)));
   const format = ps[0].format;
   // binary NBT (.dat, .nbt) is shown as JSON but can only be replaced whole
-  const mergeable = !NBT.test(dest) && format !== "nested" && ps.every((p) => p.format === format);
+  const mergeable = !NBT.test(dest) && (format === "json" || (format === "flat" && /\.(properties|txt)$/i.test(dest)));
   const kind = !keys.length ? "same" : conflicts.length ? "conflict" : superset >= 0 ? "additive" : "combine";
   return { kind, maps, keys, conflicts, superset, mergeable };
 }
@@ -272,7 +311,7 @@ function chooser(maps: Map<string, string>[], base: number, picks: Record<string
       });
       return best;
     }
-    const p = picks[k];
+    const p = hasOwn(picks, k) ? picks[k] : undefined;
     if (p !== undefined && maps[p]?.has(k)) return p;
     return maps[base].has(k) ? base : maps.findIndex((m) => m.has(k));
   };
@@ -298,11 +337,11 @@ export function mergeText(
   if (parse(texts[base], dest)?.format === "json") {
     const roots = texts.map((t) => jparse(t) as Record<string, unknown>);
     const join = (objs: (Record<string, unknown> | undefined)[], at: string) => {
-      const out: Record<string, unknown> = {};
+      const out: Record<string, unknown> = Object.create(null);
       const names = [...new Set([objs[base], ...objs].flatMap((o) => (o ? Object.keys(o) : [])))];
       for (const n of names) {
-        const p = at ? `${at}.${n}` : n;
-        const vals = objs.map((o) => o?.[n]);
+        const p = jsonPath(at, n);
+        const vals = objs.map((o) => o && hasOwn(o, n) ? o[n] : undefined);
         const present = vals.filter((v) => v !== undefined);
         // {} on one side and settings on the other: still one object, merged inside
         if (present.every(isObj) && present.some((v) => Object.keys(v).length)) {
@@ -326,9 +365,9 @@ export function mergeText(
     const m = new Map<string, string>();
     for (const line of t.split(/\r?\n/)) {
       const l = line.trim();
-      if (!l || /^[#;!]/.test(l)) continue;
+      if (ignorable(l, dest)) continue;
       const x = KEY.exec(l);
-      if (x) m.set(unquote(x[1].trim()), line);
+      if (x) m.set(x[1].trim(), line);
     }
     return m;
   };
@@ -336,9 +375,9 @@ export function mergeText(
   const seen = new Set<string>();
   const out = texts[base].split(/\r?\n/).flatMap((line) => {
     const l = line.trim();
-    const x = l && !/^[#;!]/.test(l) ? KEY.exec(l) : null;
+    const x = ignorable(l, dest) ? null : KEY.exec(l);
     if (!x) return [line];
-    const k = unquote(x[1].trim());
+    const k = x[1].trim();
     seen.add(k);
     return skip.has(k) ? [] : [raws[choose(k)]?.get(k) ?? line];
   });

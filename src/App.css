@@ -9,12 +9,6 @@
   font-display: swap;
 }
 
-@font-face {
-  font-family: "MIM Minecrafter";
-  src: url("./assets/fonts/Minecrafter.ttf") format("truetype");
-  font-display: swap;
-}
-
 :root {
   --bg: #faf9f5;
   --panel: #f4f2ea;

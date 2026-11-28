@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ConfigFile,
@@ -371,19 +371,26 @@ function ConfigEditor({
 }) {
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const saving = useRef(false);
+  const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const editable = canDiff(file.rel);
   const nbt = NBT.test(file.rel); // shown as JSON, not editable
 
   useEffect(() => {
     if (!editable) return;
+    let current = true;
+    setText(null);
+    setError(null);
     api
       .readConfig(file.path)
       .then((t) => {
+        if (!current) return;
         setText(t);
         setDraft(t);
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => { if (current) setError(String(e)); });
+    return () => { current = false; };
   }, [file.path, editable]);
 
   const dirty = text !== null && draft !== text;
@@ -395,13 +402,19 @@ function ConfigEditor({
   );
 
   async function save() {
+    if (saving.current || text === null) return;
+    saving.current = true;
+    setPending(true);
     try {
-      await api.writeConfig(file.path, draft);
+      await api.writeConfig(file.path, draft, text);
       setText(draft);
       notify(`Saved ${file.rel}`);
       onSaved();
     } catch (e) {
       notify(String(e));
+    } finally {
+      saving.current = false;
+      setPending(false);
     }
   }
 
@@ -442,7 +455,7 @@ function ConfigEditor({
           <textarea
             className="cfg-text"
             value={draft}
-            readOnly={nbt}
+            readOnly={nbt || pending}
             spellCheck={false}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -463,7 +476,7 @@ function ConfigEditor({
               <button className="linklike" onClick={() => setDraft(text)}>
                 revert
               </button>
-              <button className="btn primary" onClick={save} disabled={!!jsonError}>
+              <button className="btn primary" onClick={save} disabled={!!jsonError || pending}>
                 Save
               </button>
             </div>

@@ -1,9 +1,11 @@
 // Run: bun scripts/check_compare.ts
 import assert from "node:assert";
-import { compare, itemsOf, mergeText, sameValue } from "../src/compare";
+import { compare, itemsOf, jparse, jstr, mergeText, sameValue } from "../src/compare";
 
 // order, comments, timestamps and number style aren't differences
 assert.equal(compare(["#Mon Jan 1\na=1\nb=2\n", "#Fri Nov 22\nb=2.0\na=1\n"], "x.properties").kind, "same");
+assert.equal(compare(["fmt=plain,", "fmt=plain"], "x.properties").kind, "conflict");
+assert.equal(compare(['"key"=1', "key=1"], "x.properties").kind, "combine");
 
 // the chesttracker case: one simply has two newer settings
 const older = `{\n  // saves\n  gui: {\n    size: 1,\n  },\n}\n`;
@@ -83,8 +85,23 @@ assert.equal(mergeText([crlf, "a:1\nb:3\n"], compare([crlf, "a:1\nb:3\n"], "o.tx
 // an empty object on one side doesn't hide the other side's settings
 const e1 = `{"a":{}}`, e2 = `{"a":{"x":1}}`;
 assert.deepEqual(JSON.parse(mergeText([e1, e2], compare([e1, e2], "m.json"), "m.json", 0)!), { a: { x: 1 } });
-// a dotted key colliding with a nested one can't be told apart: not compared as settings
-assert.equal(compare([`{"a":{"b":1},"a.b":2}`, `{"a":{"b":1}}`], "m.json").kind, "unknown");
+// a literal dotted key is separate from a nested one
+const dots = [`{"a":{"b":1},"a.b":2}`, `{"a":{"b":3},"a.b":4}`];
+const dc = compare(dots, "m.json");
+assert.deepEqual(dc.conflicts, ["a.b", "a\\.b"]);
+assert.deepEqual(JSON.parse(mergeText(dots, dc, "m.json", 0, { "a\\.b": 1 })!), { a: { b: 1 }, "a.b": 4 });
+assert.equal(compare([`{"a.b":1}`, `{"a":{"b":1}}`], "m.json").kind, "combine");
+assert.equal(compare([`{"v":true}`, `{"v":"true"}`], "m.json").kind, "conflict");
+assert.equal(compare([`{"v":1}`, `{"v":"1"}`], "m.json").kind, "conflict");
+const shape = [`{"mode":{"speed":2}}`, `{"mode":false}`];
+const shapeComparison = compare(shape, "m.json");
+assert.deepEqual(shapeComparison.conflicts, ["mode"]);
+assert.deepEqual(JSON.parse(mergeText(shape, shapeComparison, "m.json", 0)!), { mode: { speed: 2 } });
+assert.deepEqual(JSON.parse(mergeText(shape, shapeComparison, "m.json", 0, { mode: 1 })!), { mode: false });
+assert.equal(compare(["gui:\n  compact: true\nserver:\n  speed: 2\n", "gui:\n  tooltip: true\n"], "x.yml").mergeable, false);
+assert.equal(itemsOf("pos", jparse("[0.5,64,0.5]") as unknown[], jparse("[0.5,70,0.5]") as unknown[], "m.json"), null);
+const marker = '{"\\u00011":"\\u00012","v":9007199254740993}';
+assert.equal(jstr(jparse(marker)), marker);
 
 // a list written item by item; NBT is shown as JSON but never mixed outside Resolve
 const s1 = `{"servers":[{"ip":"x"},{"ip":"y"}],"k":1}`, s2 = `{"servers":[{"ip":"y"},{"ip":"z"}],"k":1}`;

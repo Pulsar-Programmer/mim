@@ -72,7 +72,6 @@ export function ServersView({
   const [pending, setPending] = useState<{ path: string; servers: Server[] } | null>(null);
   const [busy, setBusy] = useState(() => serverWrite !== null);
   const [needsRefresh, setNeedsRefresh] = useState(false);
-  const editingDisabled = busy || needsRefresh;
   const listEl = useRef<HTMLUListElement>(null);
   const refocus = useRef<number | null>(null);
   const [picked, setPicked] = useState<Set<string>>(() => new Set());
@@ -87,6 +86,7 @@ export function ServersView({
   });
   const section = places.find((p) => p.key === selected || p.members?.some((m) => m.name === selected)) ?? places[0];
   const list = lists.find((l) => keyOf(l) === section.key);
+  const editingDisabled = busy || needsRefresh || !!list?.error;
   const sharers = (section.members ?? []).map((m) => m.name);
   const nameOf = (l: ServerList) => places.find((p) => p.key === keyOf(l))?.label ?? l.label;
   const others = lists.filter((l) => l !== list && places.some((p) => p.key === keyOf(l)));
@@ -144,8 +144,8 @@ export function ServersView({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => pingAll(), [list?.path, list?.servers.length]);
 
-  function mutate(run: () => Promise<string>) {
-    if (editingDisabled || serverWrite) return;
+  function mutate(run: () => Promise<string>, recovery = false) {
+    if (busy || needsRefresh || serverWrite || (list?.error && !recovery)) return;
     setBusy(true);
     serverWriteVersion++;
     disarm(bulkRemoveKey);
@@ -167,7 +167,7 @@ export function ServersView({
   function save(next: Server[], msg: string, target = list, onSaved?: () => void) {
     if (!target) return;
     return mutate(async () => {
-      await api.writeServers(target.installation, next);
+      await api.writeServers(target.installation, next, target.servers);
       onSaved?.();
       return msg;
     });
@@ -187,7 +187,7 @@ export function ServersView({
     setPending({ path: list.path, servers: next });
     return mutate(async () => {
       try {
-        await api.writeServers(list.installation, next);
+        await api.writeServers(list.installation, next, list.servers);
       } catch (e) {
         setPicked(previousPicked);
         lastClicked.current = previousAnchor;
@@ -339,12 +339,14 @@ export function ServersView({
 
   function submitForm() {
     if (!form || !list) return;
+    const original = form.index == null ? undefined : servers[form.index];
     const entry: Server = {
+      icon: null,
+      accept_textures: null,
+      hidden: false,
+      ...original,
       name: form.name.trim() || "Minecraft Server",
       ip: form.ip.trim(),
-      icon: form.index != null ? servers[form.index].icon : null,
-      accept_textures: form.index != null ? servers[form.index].accept_textures : null,
-      hidden: false,
     };
     if (!entry.ip) return notify("Give it an address");
     const next = [...servers];
@@ -557,7 +559,7 @@ export function ServersView({
           </ul>
           {list && servers.length === 0 && (
             <div className="empty">
-              {list.archived.length > 0 ? "Every server here is archived." : "No servers here yet. Add one above."}
+              {list.error ?? (list.archived.length > 0 ? "Every server here is archived." : "No servers here yet. Add one above.")}
             </div>
           )}
 
@@ -605,7 +607,7 @@ export function ServersView({
             </details>
           )}
 
-          {list && list.backup.length > 0 && (
+          {list?.backup_exists && (
             <details className="pf-archive backup">
               <summary>
                 Backup <span>{list.backup.length}</span>
@@ -632,12 +634,12 @@ export function ServersView({
               </ul>
               <button
                 className="btn small backup-restore"
-                disabled={editingDisabled}
+                disabled={busy || needsRefresh}
                 onClick={() => mutate(async () => {
                   await api.restoreServersBackup(list.installation);
                   clearPicked();
-                  return brief("Swapped in the backup — the current list is now the backup");
-                })}
+                  return "Restored the server backup";
+                }, true)}
               >
                 Restore whole backup
               </button>

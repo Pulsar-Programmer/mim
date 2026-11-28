@@ -3,6 +3,8 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   api,
+  beginFileOperation,
+  hasFileOperation,
   formatBytes,
   timeAgo,
   Installation,
@@ -145,6 +147,11 @@ function App() {
 
   useEffect(refresh, [refresh]);
 
+  const navigate = (next: View) => {
+    if (hasFileOperation()) return notify("Wait for the current file operation to finish");
+    setView(next);
+  };
+
   const sidebarToggle = (
     <button
       className="sidebar-toggle"
@@ -168,13 +175,13 @@ function App() {
         <div className="tagline">installation manager</div>
         <button
           className={`nav-new ${view === "new" ? "active" : ""}`}
-          onClick={() => setView("new")}
+          onClick={() => navigate("new")}
         >
           <span className="plus">+</span> New Install
         </button>
         <button
           className={`nav-new nav-link ${view === "link" ? "active" : ""}`}
-          onClick={() => setView("link")}
+          onClick={() => navigate("link")}
           title="Compare installations you already have and link them"
         >
           <span className="plus">⇄</span> Link Existing
@@ -187,7 +194,7 @@ function App() {
                 <button
                   key={v}
                   className={`nav-item ${view === v ? "active" : ""}`}
-                  onClick={() => setView(v)}
+                  onClick={() => navigate(v)}
                 >
                   {label}
                 </button>
@@ -204,13 +211,16 @@ function App() {
           <div className="foot-row">
             <button
               className={`nav-item ${view === "settings" ? "active" : ""}`}
-              onClick={() => setView("settings")}
+              onClick={() => navigate("settings")}
             >
               Settings
             </button>
             <UpdateButton notify={notify} />
           </div>
-          <button className="nav-item foot-link" onClick={() => api.openLauncher()}>
+          <button className="nav-item foot-link" onClick={() => {
+            if (hasFileOperation()) return notify("Wait for the current file operation to finish");
+            api.openLauncher().catch((e) => notify(String(e)));
+          }}>
             Open Launcher
             <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden>
               <path d="M3 9l6-6M4 3h5v5" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
@@ -259,7 +269,7 @@ function App() {
           <FolderView
             notify={notify}
             root={mcDir?.path ?? ""}
-            go={(v: View) => setView(v)}
+            go={navigate}
             installations={installations}
           />
         )}
@@ -573,6 +583,7 @@ function NewInstallView({
   const [loader, setLoader] = useState<Loader>("fabric");
   const [loaders, setLoaders] = useState<LoaderVersion[]>([]);
   const [loaderVersion, setLoaderVersion] = useState("");
+  const [loaderScope, setLoaderScope] = useState("");
   const [standards = []] = useCached<Standard[]>("standards", api.listStandards, notify);
   // null until the user touches it: everything on Shared's list is on by default
   const [touched, setPicked] = useState<Set<string> | null>(null);
@@ -652,17 +663,24 @@ function NewInstallView({
 
   useEffect(() => {
     if (loader === "vanilla" || !gameVersion) return;
+    let current = true;
+    setLoaderScope("");
     setLoaders([]);
     setLoaderVersion("");
     api
       .listLoaderVersions(loader, gameVersion)
       .then((l) => {
+        if (!current) return;
+        setLoaderScope(`${loader}/${gameVersion}`);
         setLoaders(l);
         const stable = l.find((x) => x.stable) ?? l[0];
         if (stable) setLoaderVersion(stable.version);
       })
-      .catch(() => setLoaders([]));
-  }, [loader, gameVersion]);
+      .catch((e) => { if (current) notify(String(e)); });
+    return () => { current = false; };
+  }, [loader, gameVersion, notify]);
+
+  const loaderReady = loader === "vanilla" || (loaderScope === `${loader}/${gameVersion}` && !!loaderVersion);
 
   const visibleVersions = useMemo(
     () => versions.filter((v) => showSnapshots || v.type === "release"),
@@ -701,6 +719,8 @@ function NewInstallView({
   async function install() {
     if (!name.trim()) return notify("Give it a name first");
     if (!gameVersion) return notify("Pick a version");
+    if (hasFileOperation() || !loaderReady) return;
+    const end = beginFileOperation();
     setBusy(
       loader === "forge" ? "Installing Forge…" : loader === "neoforge" ? "Installing NeoForge…" : "Installing…"
     );
@@ -742,6 +762,7 @@ function NewInstallView({
     } catch (e) {
       notify(String(e));
     } finally {
+      end();
       setBusy(null);
     }
   }
@@ -1050,7 +1071,7 @@ function NewInstallView({
           </div>
         </div>
 
-        <button className="btn primary big install-go" onClick={install} disabled={!!busy}>
+        <button className="btn primary big install-go" onClick={install} disabled={!!busy || !loaderReady}>
           {busy ?? "Install"}
         </button>
         {busy && (
@@ -1353,16 +1374,18 @@ function LinkField({
   useEffect(() => {
     setInfo(null);
     if (!value.trim()) return;
+    let current = true;
     const t = setTimeout(() => {
       api
         .resolveLink(value)
         .then((i) => {
+          if (!current) return;
           setInfo(i);
           onResolved?.(i);
         })
-        .catch((e) => setInfo(String(e)));
+        .catch((e) => { if (current) setInfo(String(e)); });
     }, 400);
-    return () => clearTimeout(t);
+    return () => { current = false; clearTimeout(t); };
     // onResolved changes every render; only a new link should look it up again
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);

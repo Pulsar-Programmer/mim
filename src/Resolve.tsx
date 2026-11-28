@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, OptionsSource, plural } from "./api";
-import { canon, compare, isJson, Item, itemsOf, jparse, leafText, mergeText, NBT, sameValue } from "./compare";
+import { canon, compare, hasOwn, isJson, Item, itemsOf, jparse, leafText, mergeText, NBT, sameValue } from "./compare";
 import { Modal } from "./Modal";
 import { labelOf, show } from "./OptionsView";
 import { stdScope } from "./Places";
@@ -18,16 +18,24 @@ interface Side {
 export const TEXT = /^(?!.*\.(jar|zip|gz|png|jpe?g|gif|webp|ogg|mp3|wav|mca|mcr|class|exe|dll|so|dylib|ttf|otf|db|sqlite|lock)$)/i;
 export const letter = (k: number) => String.fromCharCode(65 + (k % 26));
 
-const keyOf = (s: OptionsSource) => (s.kind === "base" ? "" : s.kind === "standard" ? stdScope(s.label) : s.label);
+const ENTRY_KEY = "/standard-entry";
+const keyOf = (s: OptionsSource) => {
+  switch (s.kind) {
+    case "base": return "";
+    case "standard": return stdScope(s.label);
+    case "entry": return ENTRY_KEY;
+    default: return s.label;
+  }
+};
 /** The place key for a standard, as `into` / `from` expect. */
 export const stdKey = (s: { name: string; builtin: boolean }) => (s.builtin ? "" : stdScope(s.name));
 export const canDiff = (name: string) => TEXT.test(name);
 
 /** Every copy of the file, and the ones that couldn't be read ("label: why"). */
-async function loadSides(dest: string): Promise<{ sides: Side[]; failed: string[] }> {
+async function loadSides(dest: string, standardEntry?: string): Promise<{ sides: Side[]; failed: string[] }> {
   const failed: string[] = [];
   const byFile = new Map<string, OptionsSource[]>();
-  for (const s of await api.diffSources(dest))
+  for (const s of await api.diffSources(dest, standardEntry))
     if (s.exists) byFile.set(s.target, [...(byFile.get(s.target) ?? []), s]);
   const sides = await Promise.all(
     [...byFile.values()].map(async (group) => {
@@ -61,7 +69,7 @@ export interface ResolveDraft {
   /** which version of each list item (`key#n`) is kept; null: left out */
   items?: Record<string, Choice>;
   /** both files as they were read: a draft for files changed since is stale */
-  seen?: [string, string];
+  seen: [string, string];
   /** NBT only: flattened paths to copy from otherPath / remove, and lists as
    * [side, index] items; the backend merges the real tags */
   take?: string[];
@@ -103,6 +111,7 @@ export function ResolveDialog({
   dest,
   into,
   from,
+  standardEntry,
   onClose,
   draft,
   onStage,
@@ -111,6 +120,7 @@ export function ResolveDialog({
   /** place keys: "" for Shared, a standard's scope, or an installation's name */
   into?: string;
   from?: string;
+  standardEntry?: string;
   onClose: () => void;
   /** the earlier draft to reopen */
   draft?: ResolveDraft;
@@ -129,10 +139,11 @@ export function ResolveDialog({
   const [longLists, setLongLists] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    loadSides(dest)
+    loadSides(dest, standardEntry)
       .then(({ sides: list, failed }) => {
         setFailed(failed);
-        const found = list.findIndex((s) => into !== undefined && s.keys.includes(into));
+        const target = standardEntry ? ENTRY_KEY : into;
+        const found = list.findIndex((s) => target !== undefined && s.keys.includes(target));
         // a draft must never land in a different file than the one it's for
         if (found < 0) return setSides([]);
         const a = Math.max(0, found);
@@ -163,7 +174,8 @@ export function ResolveDialog({
     if (!a || !b) return null;
     const c = compare([a.text, b.text], dest);
     // NBT shows as JSON; picks are applied to the real tags on save, so it can be mixed here
-    return nbt && c.kind !== "unknown" ? { ...c, mergeable: true } : c;
+    return nbt && c.kind !== "unknown" && isJson(a.text, dest) && isJson(b.text, dest)
+      ? { ...c, mergeable: true } : c;
   }, [a, b, dest, nbt]);
   const keys = cmp?.keys ?? [];
   const isOptions = dest === "options.txt";
@@ -205,7 +217,7 @@ export function ResolveDialog({
   const rows = showAll ? allKeys : keys;
   // what's already in the saved file stays; settings only the other has come along
   const chosen = (k: string): Choice => {
-    const c = k in choice ? choice[k] : cmp!.maps[0].has(k) ? 0 : 1;
+    const c = hasOwn(choice, k) ? choice[k] : cmp!.maps[0].has(k) ? 0 : 1;
     return c !== null && cmp!.maps[c].has(k) ? c : null;
   };
   const changed = (k: string) => {

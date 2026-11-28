@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, formatBytes, InstCopy, Installation, Linkable, plural, Standard, timeAgo } from "./api";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { api, beginFileOperation, hasFileOperation, formatBytes, InstCopy, Installation, Linkable, plural, Standard, timeAgo } from "./api";
 import { compare, Comparison, mergeText, sameValue } from "./compare";
 import { useCached } from "./hooks";
 import { CARET, DIR, FILE } from "./LinkEditor";
@@ -406,13 +407,13 @@ export function LinkWizard({
   const canLink = ticked.length > 0 && (files.length === 0 || nameOk || nameBlank) && !busy && !reading;
 
   async function apply() {
-    if (!canLink) return;
+    if (!canLink || !scan || hasFileOperation()) return;
     if (files.length && nameBlank) {
       notify("Name this standard before linking");
       nameInput.current?.focus();
       return;
     }
-    if (replaced.length && !armed) {
+    if (replaced.length && !armed && !existing) {
       setArmed(true); // second click confirms
       return;
     }
@@ -426,7 +427,41 @@ export function LinkWizard({
     let at = "";
     const tick = (what: string) => setBusy((at = `${what} · ${++done}/${total}`));
     const renamed: string[] = [];
+    const end = beginFileOperation();
     try {
+      setBusy((at = "Checking reviewed files"));
+      const names = pickedList.map((i) => i.name);
+      const dests = files.map((l) => l.dest);
+      const targetRevision = dests.length ? await api.linkTargetRevision(name, dests) : null;
+      if (existing && files.length) {
+        const current = (await api.listStandards()).find((s) => s.name === name);
+        if (!current) throw new Error(`Standard "${name}" changed. Reopen Compare before linking.`);
+        const affected = [...new Set([...current.installations, ...Object.keys(current.linked)])].sort();
+        const details = affected.length ? `These installations may receive the new settings: ${affected.join(", ")}.\n\n` : "";
+        const trashNote = replaced.length ? ` ${plural(replaced.length, "selected copy", "selected copies")} will go to Trash.` : "";
+        const approved = await ask(`Update the selected files in "${name}"?${trashNote}\n\n${details}${dests.join("\n")}`, {
+          title: "Update existing standard",
+          kind: "warning",
+          okLabel: "Update and link",
+          cancelLabel: "Cancel",
+        });
+        if (!approved) return;
+      }
+      const fresh = await api.scanLinkables(names);
+      const indexed = new Map(fresh.map((entry) => [entry.dest, entry]));
+      const sameScan = (a: Linkable, b: Linkable | undefined) => {
+        if (!b || a.is_dir !== b.is_dir || JSON.stringify(a.shared) !== JSON.stringify(b.shared)) return false;
+        const sort = (copies: InstCopy[]) => [...copies].sort((a, b) => a.installation.localeCompare(b.installation));
+        return JSON.stringify(sort(a.copies)) === JSON.stringify(sort(b.copies));
+      };
+      const whole = [...wholeDirs, ...(copyAllConfig ? ["config"] : [])];
+      const reviewed = scan.filter((l) => on.has(l.dest) || whole.some((folder) => under(l.dest, folder)));
+      const reviewedPaths = new Set(reviewed.map((l) => l.dest));
+      if (reviewed.some((l) => !sameScan(l, indexed.get(l.dest))) ||
+          fresh.some((l) => whole.some((folder) => under(l.dest, folder)) && !reviewedPaths.has(l.dest)) ||
+          (targetRevision !== null && await api.linkTargetRevision(name, dests) !== targetRevision)) {
+        throw new Error("Files or links changed since review. Go back and compare again.");
+      }
       if (files.length) {
         tick("Setting up");
         if (!existing) await api.createStandard(name);
@@ -479,11 +514,13 @@ export function LinkWizard({
       setStep("done");
     } catch (e) {
       notify(`Stopped at ${at}: ${e}`);
+    } finally {
+      end();
+      setBusy(null);
+      setArmed(false);
+      loadStandards();
+      onDone();
     }
-    setBusy(null);
-    setArmed(false);
-    loadStandards();
-    onDone();
   }
 
   function restart() {
@@ -855,7 +892,7 @@ export function LinkWizard({
                     .join(" · ")}
               </span>
               {files.length > 0 && (
-                <label className="lw-via" title={existing ? "Adds to this standard" : "A new standard: a folder linked into each installation"}>
+                <label className="lw-via" title={existing ? "Updates files used by this standard" : "A new standard: a folder linked into each installation"}>
                   Save to
                   <input
                     ref={nameInput}

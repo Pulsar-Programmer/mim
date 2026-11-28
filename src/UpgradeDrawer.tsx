@@ -66,10 +66,11 @@ export function UpgradeDrawer({
   const remove = stuck.filter((m) => !keep.has(m.file)).map((m) => m.file);
 
   async function upgrade() {
-    if (!target) return;
+    if (!target || !scan) return;
     setBusy(true);
     try {
-      const r = await api.upgradeInstallation(inst.name, target.game, remove);
+      const keepAnyway = stuck.filter((m) => keep.has(m.file)).map((m) => m.file);
+      const r = await api.upgradeInstallation(inst.name, target.game, remove, keepAnyway, scan.revision);
       setDone({ r, kept: stuck.length - remove.length });
       onChanged();
     } catch (e) {

@@ -3,7 +3,7 @@ import { api, Installation, plural, Standard } from "./api";
 import { buildTree, CARET, DIR, FILE, leaves, TreeNode } from "./LinkEditor";
 import { Modal } from "./Modal";
 import { StandardAvatar } from "./Places";
-import { canDiff, ResolveDialog, ResolveDraft, stdKey } from "./Resolve";
+import { canDiff, ResolveDialog, ResolveDraft } from "./Resolve";
 
 /** How many top-level items a standard's card shows before "+N more". */
 const CARD_ITEMS = 8;
@@ -234,7 +234,7 @@ export function StandardFiles({
   const [q, setQ] = useState("");
   // folders start open at the top level and closed below; this holds the ones toggled
   const [toggled, setToggled] = useState<Set<string>>(new Set());
-  const [diffing, setDiffing] = useState<{ s: Standard; rel: string; dest: string } | null>(null);
+  const [diffing, setDiffing] = useState<{ rel: string; dest: string } | null>(null);
   // resolved files, keyed by rel_path; only the Save bar writes them
   const [drafts, setDrafts] = useState<Record<string, ResolveDraft>>({});
   const [saving, setSaving] = useState(false);
@@ -333,7 +333,7 @@ export function StandardFiles({
           <button
             className={`btn small sf-diff ${drafts[e.rel_path] ? "primary" : ""}`}
             aria-label={`Resolve ${e.name}`}
-            onClick={() => setDiffing({ s, rel: e.rel_path, dest: e.name })}
+            onClick={() => setDiffing({ rel: e.rel_path, dest: e.name })}
           >
             {drafts[e.rel_path] ? `Resolved · ${drafts[e.rel_path].changes}` : "Resolve"}
           </button>
@@ -446,7 +446,7 @@ export function StandardFiles({
     {diffing && (
       <ResolveDialog
         dest={diffing.dest}
-        into={stdKey(diffing.s)}
+        standardEntry={diffing.rel}
         onClose={() => setDiffing(null)}
         draft={drafts[diffing.rel]}
         onStage={(d) => {

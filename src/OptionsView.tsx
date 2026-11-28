@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, Installation, OptionEntry, OptionsSource, Standard } from "./api";
 import { sameValue } from "./compare";
 import { instancePlaces, PlacePicker, stdScope } from "./Places";
@@ -275,6 +275,9 @@ export function OptionsView({
     notify
   );
 
+  const saving = useRef(false);
+  const editBasis = useRef<OptionEntry[] | undefined>(undefined);
+  const [pending, setPending] = useState(false);
   const [edits, setEdits] = useState<Map<string, string>>(new Map());
   const [query, setQuery] = useState("");
   const [diffOnly, setDiffOnly] = useState(false);
@@ -282,6 +285,7 @@ export function OptionsView({
   // resolved but unsaved; the Save bar writes it, and switching place drops it
   const [draft, setDraft] = useState<ResolveDraft | null>(null);
   useEffect(() => {
+    editBasis.current = undefined;
     setEdits(new Map());
     setDraft(null);
   }, [source?.path]);
@@ -311,15 +315,20 @@ export function OptionsView({
     return GROUPS.filter((g) => map.has(g)).map((g) => [g, map.get(g)!] as const);
   }, [keys, diffKeys, query, diffOnly, comparing]);
 
-  const set = (k: string) => (v: string) =>
+  const set = (k: string) => (v: string) => {
+    if (saving.current) return;
+    if (!edits.size) editBasis.current = entries;
     setEdits((prev) => {
       const next = new Map(prev);
       v === mine.get(k) ? next.delete(k) : next.set(k, v);
       return next;
     });
+  };
 
   /** stage every one of theirs that differs; nothing is saved yet */
   function takeAll() {
+    if (saving.current) return;
+    if (!edits.size) editBasis.current = entries;
     const next = new Map(edits);
     for (const k of diffKeys) {
       const v = theirs.get(k);
@@ -329,7 +338,9 @@ export function OptionsView({
   }
 
   async function save() {
-    if (!source || !entries) return;
+    if (!source || !entries || saving.current) return;
+    saving.current = true;
+    setPending(true);
     try {
       if (draft) {
         await api.writeMerged(draft);
@@ -340,13 +351,17 @@ export function OptionsView({
         return;
       }
       const added = [...edits].filter(([k]) => !mine.has(k));
-      await api.writeOptions(source.path, [...entries.map(([k, v]) => [k, edits.get(k) ?? v] as OptionEntry), ...added]);
+      await api.writeOptions(source.path, [...entries.map(([k, v]) => [k, edits.get(k) ?? v] as OptionEntry), ...added], editBasis.current ?? entries);
       notify(`Saved ${edits.size} change${edits.size === 1 ? "" : "s"} · backup at options.txt.bak`);
+      editBasis.current = undefined;
       setEdits(new Map());
-      reload();
+      await reload();
       if (sameFile) reloadOther();
     } catch (e) {
       notify(String(e));
+    } finally {
+      saving.current = false;
+      setPending(false);
     }
   }
 
@@ -355,7 +370,7 @@ export function OptionsView({
   async function copyFrom() {
     if (!source || !seed) return;
     try {
-      await api.writeOptions(source.path, await api.readOptions(seed.path));
+      await api.writeOptions(source.path, await api.readOptions(seed.path), []);
       notify(`Copied ${nameOf(seed)} options into ${source.label}`);
       reloadSources();
       reloadStandards();
@@ -383,7 +398,7 @@ export function OptionsView({
           <b>Compare with</b> to see what differs and take its values</span>.
       </p>
 
-      <PlacePicker places={places} value={section.key} onChange={setSelected} />
+      <PlacePicker places={places} value={section.key} onChange={(key) => { if (!saving.current) setSelected(key); }} />
       <div className="options-layout">
         <section className="options-editor">
           {sharers.length > 0 && (
@@ -414,7 +429,7 @@ export function OptionsView({
                 />
                 <label className="inline-check">
                   Compare with
-                  <select value={other?.path ?? ""} onChange={(e) => setComparePick(e.target.value)}>
+                  <select value={other?.path ?? ""} disabled={pending} onChange={(e) => setComparePick(e.target.value)}>
                     <option value="">nothing</option>
                     {sources
                       .filter((s) => places.some((p) => p.key === keyOf(s)))
@@ -523,14 +538,16 @@ export function OptionsView({
           <span className="hint">close Minecraft first or it'll overwrite them</span>
           <button
             className="linklike"
+            disabled={pending}
             onClick={() => {
+              editBasis.current = undefined;
               setEdits(new Map());
               setDraft(null);
             }}
           >
             revert
           </button>
-          <button className="btn primary" onClick={save}>
+          <button className="btn primary" onClick={save} disabled={pending}>
             Save
           </button>
         </div>

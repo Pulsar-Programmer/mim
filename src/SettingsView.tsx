@@ -4,7 +4,6 @@ import { FontChoice, Settings, fontInstalled } from "./settings";
 const FONTS: { id: FontChoice; label: string; family?: string }[] = [
   { id: "default", label: "MIM default", family: '"P22 Mackinack Pro", "Lora", serif' },
   { id: "minecraftia", label: "Minecraftia", family: '"MIM Minecraftia", monospace' },
-  { id: "minecraft", label: "Minecraft", family: '"MIM Minecrafter", monospace' },
   { id: "system", label: "System", family: "-apple-system, sans-serif" },
   { id: "mono", label: "Monospace", family: "ui-monospace, monospace" },
   { id: "custom", label: "Custom…" },
@@ -54,21 +53,13 @@ export function SettingsView({
                 Aa
               </span>
               <span className="font-label">{f.label}</span>
-              {(f.id === "minecraft" || f.id === "minecraftia") && <span className="font-status ok">built in</span>}
+              {f.id === "minecraftia" && <span className="font-status ok">built in</span>}
             </button>
           ))}
         </div>
 
-        {settings.font === "minecraft" && (
-          <p className="hint wide settings-note">
-            Headings in <b>Minecrafter</b>
-            {settings.fontScope === "everything" && (
-              <>
-                , text in <b>Minecraftia</b> (© Andrew Tyler, CC BY-SA 3.0)
-              </>
-            )}
-            <span className="more"> — {settings.fontScope === "everything" ? "both ship" : "ships"} with MIM</span>.
-          </p>
+        {settings.font === "minecraftia" && (
+          <p className="hint wide settings-note">Minecraftia by Andrew Tyler · CC BY-SA 3.0</p>
         )}
 
         {settings.font === "custom" && (

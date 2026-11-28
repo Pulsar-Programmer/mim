@@ -6,7 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export type Theme = "system" | "light" | "dark";
 
-export type FontChoice = "default" | "minecraft" | "minecraftia" | "system" | "mono" | "custom";
+export type FontChoice = "default" | "minecraftia" | "system" | "mono" | "custom";
 
 export interface Settings {
   font: FontChoice;
@@ -28,13 +28,14 @@ export const DEFAULT_SETTINGS: Settings = {
 
 /** Bundled with the app (src/assets/fonts), so no install needed. */
 const MINECRAFT_BODY = '"MIM Minecraftia", monospace';
-const MINECRAFT_HEADINGS = '"MIM Minecrafter", "MIM Minecraftia", monospace';
 
 const KEY = "mim.settings";
 
 export function loadSettings(): Settings {
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(KEY) ?? "{}") };
+    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    if (saved?.font === "minecraft") saved.font = "minecraftia";
+    return { ...DEFAULT_SETTINGS, ...saved };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -65,7 +66,7 @@ export function fontInstalled(family: string): boolean {
   });
 }
 
-const STACKS: Record<Exclude<FontChoice, "minecraft" | "custom">, string | null> = {
+const STACKS: Record<Exclude<FontChoice, "custom">, string | null> = {
   default: null, // keep the stylesheet's stacks
   minecraftia: MINECRAFT_BODY,
   system: '-apple-system, "SF Pro Text", "Helvetica Neue", sans-serif',
@@ -104,10 +105,7 @@ export function applySettings(s: Settings) {
   const root = document.documentElement.style;
   let headings: string | null;
   let body: string | null;
-  if (s.font === "minecraft") {
-    headings = MINECRAFT_HEADINGS;
-    body = MINECRAFT_BODY;
-  } else if (s.font === "custom") {
+  if (s.font === "custom") {
     headings = body = s.customFont.trim() ? `"${s.customFont.trim()}", serif` : null;
   } else {
     headings = body = STACKS[s.font];
@@ -119,9 +117,8 @@ export function applySettings(s: Settings) {
   }
   if (body && s.fontScope === "everything") root.setProperty("--body", body);
   // ponytail: measured from a Hypixel card's "H"; other glyphs may need their own offset
-  if (s.font === "minecraft") root.setProperty("--initial-nudge", "0.074em, -0.0625em");
   // every Minecraftia glyph sits exactly 0.0625em left of its advance box's center
-  else if (s.font === "minecraftia") root.setProperty("--initial-nudge", "0.0625em, 0");
+  if (s.font === "minecraftia") root.setProperty("--initial-nudge", "0.0625em, 0");
   else root.removeProperty("--initial-nudge");
   // native webview zoom (like ⌘+), so 100vh layouts still fit the window
   getCurrentWebview().setZoom(s.scale).catch(() => {});

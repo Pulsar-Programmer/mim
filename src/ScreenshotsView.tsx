@@ -135,13 +135,15 @@ export function ScreenshotsView({
   const [row, setRow] = usePref("mim.shots.row", 150);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selecting, setSelecting] = useState(false);
-  const anchor = useRef<number | null>(null);
+  const anchor = useRef<string | null>(null);
   const [open, setOpen] = useState<number | null>(null);
   const [autoplay, setAutoplay] = useState(false);
   const [heroPath, setHeroPath] = useState<string | null>(null);
   const heroImg = useRef<HTMLImageElement>(null);
 
-  const { armed, confirm } = useConfirm(notify, reload);
+  const { armed, confirm, disarm } = useConfirm(notify, reload);
+  const bulkKey = JSON.stringify(["bulk", location, onlyFavs, [...selected].sort()]);
+  useEffect(() => () => disarm(bulkKey), [bulkKey]);
 
   const shots: Shot[] = useMemo(
     () => raw.filter((s) => !gone.has(s.path)).map((s) => ({ ...s, taken: takenAt(s) })),
@@ -167,9 +169,9 @@ export function ScreenshotsView({
   }, [shown]);
 
   const hero =
-    shots.find((s) => s.path === heroPath) ??
-    shots.find((s) => favs.has(s.path)) ??
-    [...shots].sort((a, b) => (b.taken?.getTime() ?? 0) - (a.taken?.getTime() ?? 0))[0];
+    shown.find((s) => s.path === heroPath) ??
+    shown.find((s) => favs.has(s.path)) ??
+    [...shown].sort((a, b) => (b.taken?.getTime() ?? 0) - (a.taken?.getTime() ?? 0))[0];
   const dates = shots.map((s) => s.taken?.getTime()).filter((t): t is number => !!t);
   const span =
     dates.length > 1
@@ -216,8 +218,9 @@ export function ScreenshotsView({
 
   function onTile(e: MouseEvent, index: number) {
     const path = shown[index].path;
-    if (e.shiftKey && anchor.current != null) {
-      const [a, b] = [anchor.current, index].sort((x, y) => x - y);
+    const anchorIndex = shown.findIndex((s) => s.path === anchor.current);
+    if (e.shiftKey && anchorIndex >= 0) {
+      const [a, b] = [anchorIndex, index].sort((x, y) => x - y);
       setSelected(new Set([...selected, ...shown.slice(a, b + 1).map((s) => s.path)]));
       setSelecting(true);
       return;
@@ -227,10 +230,10 @@ export function ScreenshotsView({
       next.has(path) ? next.delete(path) : next.add(path);
       setSelected(next);
       setSelecting(next.size > 0 || selecting);
-      anchor.current = index;
+      anchor.current = path;
       return;
     }
-    anchor.current = index;
+    anchor.current = path;
     openAt(index);
   }
 
@@ -308,6 +311,7 @@ export function ScreenshotsView({
           value={location}
           onChange={(l) => {
             setLocation(l);
+            clearSelection();
             setOpen(null);
           }}
         />
@@ -317,7 +321,7 @@ export function ScreenshotsView({
         <div className="shot-toolbar">
           <button
             className={`pill ${onlyFavs ? "on" : ""}`}
-            onClick={() => setOnlyFavs(!onlyFavs)}
+            onClick={() => { setOnlyFavs(!onlyFavs); clearSelection(); }}
             title="Only favorites"
           >
             ★ <span className="count">{shots.filter((s) => favs.has(s.path)).length}</span>
@@ -423,14 +427,14 @@ export function ScreenshotsView({
             className="linklike danger-link"
             disabled={!selected.size}
             onClick={() =>
-              confirm("bulk", async () => {
-                const msg = await trash([...selected]);
+              confirm(bulkKey, async () => {
+                const msg = await trash(shown.filter((s) => selected.has(s.path)).map((s) => s.path));
                 clearSelection();
                 return msg;
               })
             }
           >
-            {armed === "bulk" ? `trash ${selected.size}?` : "move to trash"}
+            {armed === bulkKey ? `trash ${selected.size}?` : "move to trash"}
           </button>
           <button className="select-x" onClick={clearSelection} aria-label="Done selecting">
             ✕
