@@ -359,7 +359,9 @@ function InstallationsView({
   async function rename(inst: Installation, to: string) {
     if (activeRename.current !== inst.name) return;
     editName(null);
-    if (!to.trim() || to.trim() === inst.name) return;
+    if (!to.trim() || to.trim() === inst.name || busy || hasFileOperation()) return;
+    const end = beginFileOperation();
+    setBusy(true);
     try {
       await api.renameInstallation(inst.name, to.trim());
       notify(brief(`Renamed to "${to.trim()}" — folder, launcher profile and links follow`));
@@ -367,6 +369,9 @@ function InstallationsView({
       loadStandards();
     } catch (e) {
       notify(String(e));
+    } finally {
+      end();
+      setBusy(false);
     }
   }
 

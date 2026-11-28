@@ -87,6 +87,7 @@ export function ModsView({
       if (!(await okToChangeShared([m.path], `Turning ${m.name} ${m.enabled ? "off" : "on"}`, true))) return;
       await api.toggleMod(m.path);
       reload();
+      onChanged();
     } catch (e) {
       notify(String(e));
     }
@@ -149,7 +150,7 @@ export function ModsView({
         </div>
         <div className="row-inline">
           {folder && (
-            <button className="btn" onClick={() => api.revealPath(folder, false)}>
+            <button className="btn" onClick={() => api.revealPath(folder, false).catch((e) => notify(String(e)))}>
               Open Folder
             </button>
           )}

@@ -23,6 +23,7 @@ export function AddToStandard({
   const [typed, setTyped] = useState("");
   const [find, setFind] = useState("");
   const [clash, setClash] = useState<string[]>([]);
+  const [mergeDirs, setMergeDirs] = useState(false);
   const [busy, setBusy] = useState(false);
   const [diffing, setDiffing] = useState<string | null>(null);
   // resolved clashes; written only once the add has gone through
@@ -33,6 +34,7 @@ export function AddToStandard({
     setItems(null);
     setWant(new Set());
     setClash([]);
+    setMergeDirs(false);
     setDrafts({});
     api
       .listItems(from || null)
@@ -59,6 +61,8 @@ export function AddToStandard({
 
   async function add(replace = false, merge = false) {
     if (!names.length || busy) return;
+    const willMerge = merge || mergeDirs;
+    if (merge) setMergeDirs(true);
     setBusy(true);
     try {
       // first, while both copies are still there. From an installation, replacing
@@ -66,7 +70,7 @@ export function AddToStandard({
       // copy the source over it, so resolved names are left out of the add.
       if (replace) await api.writeMerged(...resolved);
       const rest = from || !replace ? names : names.filter((n) => !drafts[n]);
-      const inWay = rest.length ? await api.addToStandard(std.name, from || null, rest, replace, merge) : [];
+      const inWay = rest.length ? await api.addToStandard(std.name, from || null, rest, replace, willMerge) : [];
       if (inWay.length && !replace) {
         setClash(inWay);
       } else {
@@ -89,6 +93,7 @@ export function AddToStandard({
     next.has(n) ? next.delete(n) : next.add(n);
     setWant(next);
     setClash([]);
+    setMergeDirs(false);
     setDrafts({});
   };
 
@@ -151,6 +156,7 @@ export function AddToStandard({
             onChange={(e) => {
               setTyped(e.target.value);
               setClash([]);
+              setMergeDirs(false);
               setDrafts({});
             }}
             onKeyDown={(e) => e.key === "Enter" && add(allResolved)}

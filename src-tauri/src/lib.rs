@@ -1014,6 +1014,9 @@ fn merge_children(own: &Path, shared: &Path, tag: &str, moves: &mut Vec<(PathBuf
     for child in children {
         let p = child.path();
         let name = child.file_name();
+        if links_to(&p, &shared.join(&name)) {
+            continue;
+        }
         let name_text = name.to_string_lossy();
         let (stem, ext) = match name_text.rsplit_once('.') {
             Some((s, e)) if p.is_file() && !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -2094,16 +2097,13 @@ fn copy_standard(name: String, installation: String, rel_paths: Vec<String>) -> 
 /// A link to `src` becomes a real copy; another link is swapped; the
 /// installation's own different copy goes to the Trash.
 fn copy_entry(inst: &Path, src: &Path, name: &str) -> CmdResult<()> {
-    let (state, _) = link_state(inst, src, name);
     let dest = inst.join(name);
-    if state.state == "linked" {
-        while let Some(ancestor) = linked_ancestor(inst, &dest) {
-            expand_link(&ancestor).map_err(err)?;
-        }
-        return detach(&[dest], true);
+    while let Some(ancestor) = linked_ancestor(inst, &dest) {
+        expand_link(&ancestor).map_err(err)?;
     }
-    if linked_ancestor(inst, &dest).is_some() {
-        return Err(format!("{name} is inside a linked folder — unlink that first"));
+    let (state, _) = link_state(inst, src, name);
+    if state.state == "linked" {
+        return detach(&[dest], true);
     }
     if !is_link(&dest) && dest.is_file() && src.is_file() {
         if fs::read(&dest).map_err(err)? == fs::read(src).map_err(err)? {
@@ -2976,7 +2976,7 @@ fn duplicate_installation(name: String, new_name: String) -> CmdResult<()> {
         }
     }
     for (_, std) in visible_children(&standards_dir()) {
-        if read_links(&std).contains(&name) {
+        if std.is_dir() && read_links(&std).contains(&name) {
             add_link(&std, new)?;
         }
     }
@@ -3013,6 +3013,9 @@ fn rename_installation(name: String, new_name: String) -> CmdResult<()> {
     }
     let mut links = vec![];
     for (_, std) in visible_children(&standards_dir()) {
+        if !std.is_dir() {
+            continue;
+        }
         let file = std.join(LINKS_FILE);
         let original = match fs::read(&file) {
             Ok(bytes) => bytes,
@@ -4696,12 +4699,16 @@ fn import_world_into(saves: &Path, source: &str) -> CmdResult<String> {
     let result = match world {
         None => Err("no level.dat found — that isn't a Minecraft world".into()),
         Some(w) => {
-            let name = if w == tmp || w == src {
+            let raw_name: String = if w == src {
+                src.file_name().unwrap_or_default().to_string_lossy().into()
+            } else if w == tmp {
                 stem
             } else {
                 w.file_name().unwrap_or_default().to_string_lossy().into()
             };
-            let dest = free_path(saves, &name);
+            let trimmed = raw_name.trim().trim_start_matches('.');
+            let name = if valid_name(trimmed) { trimmed } else { "World" };
+            let dest = free_path(saves, name);
             match copy_recursive(&w, &dest) {
                 Ok(()) => Ok(dest.file_name().unwrap_or_default().to_string_lossy().into()),
                 Err(e) => {
@@ -8469,7 +8476,9 @@ mod tests {
         TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
 
         assert!(rename_installation("Old".into(), "Shared".into()).is_err());
+        fs::write(root.join("standards/banner.png"), "png").unwrap();
         rename_installation("Old".into(), " New ".into()).unwrap();
+        assert!(root.join("standards/banner.png").is_file());
         let moved = root.join("installations").join("New");
         assert!(!inst.exists() && fs::read_to_string(moved.join("options.txt")).unwrap() == "fov:1");
         let p = read_profiles().unwrap();
@@ -9248,6 +9257,72 @@ mod tests {
         let o = parse_options("fov:0.5\nresourcePacks:[\"file/a:b.zip\"]\n\n");
         assert_eq!(o[1], ("resourcePacks".into(), "[\"file/a:b.zip\"]".into()));
         assert_eq!(o.len(), 2);
+    }
+
+    #[test]
+    fn merge_partial_shared_folder_keeps_existing_links() {
+        let root = temp_root("merge-partial");
+        let (own, shared) = (root.join("inst/saves"), root.join("saves"));
+        fs::create_dir_all(shared.join("World")).unwrap();
+        fs::write(shared.join("World/level.dat"), "shared").unwrap();
+        fs::create_dir_all(own.join("Mine")).unwrap();
+        fs::write(own.join("Mine/level.dat"), "mine").unwrap();
+        symlink(shared.join("World"), own.join("World")).unwrap();
+
+        let mut moves = vec![];
+        let renamed = merge_children(&own, &shared, "A", &mut moves).unwrap();
+        assert!(renamed.is_empty(), "{renamed:?}");
+        assert!(!shared.join("World (A)").exists());
+        assert_eq!(fs::read_to_string(shared.join("World/level.dat")).unwrap(), "shared");
+        assert_eq!(fs::read_to_string(shared.join("Mine/level.dat")).unwrap(), "mine");
+        assert_eq!(moves.len(), 1);
+        assert!(is_link(&own.join("World")));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_entry_expands_other_linked_folder() {
+        let root = temp_root("copy-other-folder");
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+        let (std_a, std_b, inst) = (root.join("std_a/config"), root.join("std_b/config"), root.join("inst"));
+        fs::create_dir_all(&std_a).unwrap();
+        fs::create_dir_all(&std_b).unwrap();
+        fs::create_dir_all(&inst).unwrap();
+        fs::write(std_a.join("a.json"), "a").unwrap();
+        fs::write(std_a.join("b.json"), "b").unwrap();
+        fs::write(std_b.join("a.json"), "a").unwrap();
+        symlink(&std_a, inst.join("config")).unwrap();
+
+        copy_entry(&inst, &std_b.join("a.json"), "config/a.json").unwrap();
+        assert!(!is_link(&inst.join("config")));
+        assert!(!is_link(&inst.join("config/a.json")));
+        assert_eq!(fs::read_to_string(inst.join("config/a.json")).unwrap(), "a");
+        assert!(links_to(&inst.join("config/b.json"), &std_a.join("b.json")));
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn import_world_keeps_dots_in_folder_names_and_sanitizes_hidden_names() {
+        let root = temp_root("import-dots");
+        let saves = root.join("saves");
+        let dot_world = root.join("src/Survival 1.21.4");
+        fs::create_dir_all(&dot_world).unwrap();
+        fs::write(dot_world.join("level.dat"), "lvl").unwrap();
+        assert_eq!(
+            import_world_into(&saves, &dot_world.to_string_lossy()).unwrap(),
+            "Survival 1.21.4"
+        );
+        assert!(saves.join("Survival 1.21.4/level.dat").is_file());
+
+        let hidden_world = root.join("src/.secret");
+        fs::create_dir_all(&hidden_world).unwrap();
+        fs::write(hidden_world.join("level.dat"), "lvl").unwrap();
+        let imported = import_world_into(&saves, &hidden_world.to_string_lossy()).unwrap();
+        assert!(!imported.starts_with('.'));
+        assert_eq!(imported, "secret");
+        assert!(saves.join("secret/level.dat").is_file());
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 

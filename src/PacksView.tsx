@@ -266,7 +266,7 @@ export function PacksView({
         {mode === "view" && (
           <div className="row-inline">
             {list && !section.empty && (
-              <button className="btn" onClick={() => api.revealPath(list.dir, false)}>
+              <button className="btn" onClick={() => api.revealPath(list.dir, false).catch((e) => notify(String(e)))}>
                 Open Folder
               </button>
             )}

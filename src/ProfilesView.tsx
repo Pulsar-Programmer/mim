@@ -183,7 +183,7 @@ export function ProfilesView({
                 <button
                   className="pf-folder"
                   title={`Open ${p.game_dir}`}
-                  onClick={() => api.revealPath(p.game_dir, false)}
+                  onClick={() => api.revealPath(p.game_dir, false).catch((e) => notify(String(e)))}
                 >
                   {folderLabel(p)}
                 </button>
@@ -256,7 +256,7 @@ export function ProfilesView({
           <button
             className="btn"
             title="Every edit saves a copy of launcher_profiles.json here first"
-            onClick={() => api.revealPath(data.backups, false)}
+            onClick={() => api.revealPath(data.backups, false).catch((e) => notify(String(e)))}
           >
             Open Backups
           </button>

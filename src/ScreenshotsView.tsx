@@ -576,8 +576,8 @@ function Viewer(props: {
       i: () => setInfo(!info),
       f: () => props.toggleFav(shot.path),
       c: copy,
-      r: () => api.revealPath(shot.path),
-      o: () => api.revealPath(shot.path, false),
+      r: () => api.revealPath(shot.path).catch((e) => notify(String(e))),
+      o: () => api.revealPath(shot.path, false).catch((e) => notify(String(e))),
       "+": () => zoomAt(z.s * 1.5),
       "=": () => zoomAt(z.s * 1.5),
       "-": () => zoomAt(z.s / 1.5),
@@ -818,8 +818,8 @@ function Viewer(props: {
 
             <div className="vs-actions">
               <button className="btn" onClick={copy}>Copy image</button>
-              <button className="btn" onClick={() => api.revealPath(shot.path, false)}>Open in Preview</button>
-              <button className="btn" onClick={() => api.revealPath(shot.path)}>Show in Finder</button>
+              <button className="btn" onClick={() => api.revealPath(shot.path, false).catch((e) => notify(String(e)))}>Open in Preview</button>
+              <button className="btn" onClick={() => api.revealPath(shot.path).catch((e) => notify(String(e)))}>Show in Finder</button>
               <button className={`btn danger ${trashArmed ? "armed" : ""}`} onClick={() => props.onTrash(shot.path)}>
                 {trashArmed ? "Click again to trash" : "Move to Trash"}
               </button>

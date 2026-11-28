@@ -368,7 +368,9 @@ export function OptionsView({
   // a missing options.txt starts from the compared one, or the Minecraft folder's
   const seed = other && theirs.size ? other : sources.find((s) => s.kind === "base" && s.exists);
   async function copyFrom() {
-    if (!source || !seed) return;
+    if (!source || !seed || saving.current) return;
+    saving.current = true;
+    setPending(true);
     try {
       await api.writeOptions(source.path, await api.readOptions(seed.path), []);
       notify(`Copied ${nameOf(seed)} options into ${source.label}`);
@@ -377,6 +379,9 @@ export function OptionsView({
       reload();
     } catch (e) {
       notify(String(e));
+    } finally {
+      saving.current = false;
+      setPending(false);
     }
   }
 
@@ -413,7 +418,7 @@ export function OptionsView({
                 built-in defaults here, <i>not</i> your Minecraft folder options.
               </p>
               {seed && (
-                <button className="btn primary" onClick={copyFrom}>
+                <button className="btn primary" disabled={pending} onClick={copyFrom}>
                   Copy {nameOf(seed)} options here
                 </button>
               )}
@@ -460,7 +465,7 @@ export function OptionsView({
                 >
                   {draft ? `Resolved · ${draft.changes}` : "Resolve"}
                 </button>
-                <button className="linklike" onClick={() => source && api.revealPath(source.path)}>
+                <button className="linklike" onClick={() => source && api.revealPath(source.path).catch((e) => notify(String(e)))}>
                   reveal file
                 </button>
               </div>

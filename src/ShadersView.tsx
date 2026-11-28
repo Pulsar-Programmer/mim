@@ -243,7 +243,7 @@ export function ShadersView({
         {mode === "view" && (
           <div className="row-inline">
             {list && !section.empty && (
-              <button className="btn" onClick={() => api.revealPath(list.dir, false)}>
+              <button className="btn" onClick={() => api.revealPath(list.dir, false).catch((e) => notify(String(e)))}>
                 Open Folder
               </button>
             )}
@@ -376,12 +376,12 @@ export function ShadersView({
         </section>
       </div>
 
-      {open && <Viewer {...open} onClose={() => setOpen(null)} />}
+      {open && <Viewer {...open} notify={notify} onClose={() => setOpen(null)} />}
     </>
   );
 }
 
-function Viewer({ pack, info, index, onClose }: Open & { onClose: () => void }) {
+function Viewer({ pack, info, index, notify, onClose }: Open & { notify: (m: string) => void; onClose: () => void }) {
   const [at, setAt] = useState(index);
   const strip = useRef<HTMLDivElement>(null);
   const image = info.images[at];
@@ -416,7 +416,7 @@ function Viewer({ pack, info, index, onClose }: Open & { onClose: () => void }) 
             <button className="vs-btn wide" onClick={() => openUrl(info.page)} title="Open on Modrinth">
               Modrinth
             </button>
-            <button className="vs-btn wide" onClick={() => api.revealPath(pack.path)} title="Show in folder">
+            <button className="vs-btn wide" onClick={() => api.revealPath(pack.path).catch((e) => notify(String(e)))} title="Show in folder">
               Reveal
             </button>
             <button className="vs-btn" onClick={onClose} title="Close (esc)" aria-label="Close">

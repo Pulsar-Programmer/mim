@@ -197,7 +197,7 @@ export function ConfigView({
           </p>
         </div>
         {overview && (
-          <button className="btn" onClick={() => api.revealPath(overview.dir, false)}>
+          <button className="btn" onClick={() => api.revealPath(overview.dir, false).catch((e) => notify(String(e)))}>
             Open Folder
           </button>
         )}
@@ -321,7 +321,7 @@ export function ConfigView({
                         )}
                       </p>
                       <span className="cfg-size">{formatBytes(l.size_bytes)}</span>
-                      <button className="linklike" onClick={() => api.revealPath(l.path)}>
+                      <button className="linklike" onClick={() => api.revealPath(l.path).catch((e) => notify(String(e)))}>
                         reveal
                       </button>
                     </li>
@@ -459,7 +459,7 @@ function ConfigEditor({
               {LINK} Share
             </button>
           )}
-          <button className="linklike" onClick={() => api.revealPath(file.path)}>
+          <button className="linklike" onClick={() => api.revealPath(file.path).catch((e) => notify(String(e)))}>
             reveal
           </button>
         </span>

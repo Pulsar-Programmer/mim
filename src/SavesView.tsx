@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { api, formatBytes, okToChangeShared, timeAgo, Installation, Standard, World, WorldDetails } from "./api";
+import { api, beginFileOperation, formatBytes, hasFileOperation, okToChangeShared, timeAgo, Installation, Standard, World, WorldDetails } from "./api";
 import { PlacePicker, scopeName, sharedPlaces } from "./Places";
 import { Drawer } from "./Modal";
 import { useCached, useConfirm } from "./hooks";
@@ -39,6 +39,7 @@ export function SavesView({
   const [worlds = [], reload] = useCached<World[]>("saves", api.listSaves, notify);
   const [location, setLocation] = useState("all");
   const [open, setOpen] = useState<World | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const [standards = [], reloadStandards] = useCached<Standard[]>("standards", api.listStandards, notify);
   const shown = worlds.filter((w) => location === "all" || w.location === location);
@@ -47,20 +48,26 @@ export function SavesView({
   const target = location === "all" ? "Shared" : location;
 
   async function importWorld(kind: "folder" | "zip") {
-    const src = await openDialog({
-      title: `Import a world into ${scopeName(target)}`,
-      directory: kind === "folder",
-      multiple: false,
-      filters: kind === "zip" ? [{ name: "World zip", extensions: ["zip"] }] : undefined,
-    });
-    if (typeof src !== "string") return;
+    if (importing || hasFileOperation()) return;
+    const end = beginFileOperation();
+    setImporting(true);
     try {
+      const src = await openDialog({
+        title: `Import a world into ${scopeName(target)}`,
+        directory: kind === "folder",
+        multiple: false,
+        filters: kind === "zip" ? [{ name: "World zip", extensions: ["zip"] }] : undefined,
+      });
+      if (typeof src !== "string") return;
       const name = await api.importWorld(src, target === "Shared" ? null : target);
       notify(`Imported “${name}” into ${scopeName(target)}`);
       reload();
       reloadStandards();
     } catch (e) {
       notify(String(e));
+    } finally {
+      end();
+      setImporting(false);
     }
   }
 
@@ -74,11 +81,11 @@ export function SavesView({
           </p>
         </div>
         <div className="row-inline">
-          <button className="btn" onClick={() => importWorld("zip")}>
+          <button className="btn" disabled={importing} onClick={() => importWorld("zip")}>
             Import .zip…
           </button>
-          <button className="btn primary" onClick={() => importWorld("folder")}>
-            + Import World
+          <button className="btn primary" disabled={importing} onClick={() => importWorld("folder")}>
+            {importing ? "Importing…" : "+ Import World"}
           </button>
         </div>
       </header>
@@ -281,7 +288,7 @@ function WorldDrawer({
       )}
 
       <div className="drawer-actions">
-        <button className="btn" disabled={busy} onClick={() => api.revealPath(w.path, false)}>
+        <button className="btn" disabled={busy} onClick={() => api.revealPath(w.path, false).catch((e) => notify(String(e)))}>
           Open in Finder
         </button>
         <button className="btn" disabled={busy} onClick={backup}>

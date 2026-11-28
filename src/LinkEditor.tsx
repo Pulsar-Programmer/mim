@@ -165,7 +165,11 @@ export function LinkEditor({
   const toCopy = picked.filter((r) => modeOf(r) === "copy");
   const toUnlink = [...linkedNow].filter((r) => !want.has(r) && !covered(r));
   // Shared folders the installation has its own of get merged in; the rest are replaced
-  const merge = std.builtin ? toLink.filter((r) => st(r) === "own" && isDir(r) && !nameOf(r).includes("/")) : [];
+  const merge = std.builtin
+    ? toLink.filter(
+        (r) => (st(r) === "own" || st(r) === "partial") && isDir(r) && !nameOf(r).includes("/") && nameOf(r) !== "config"
+      )
+    : [];
   const trash = [...toLink, ...toCopy].filter((r) => (st(r) === "own" || st(r) === "partial") && !merge.includes(r));
   const swap = [...toLink, ...toCopy].filter((r) => st(r) === "other");
   const changed = toLink.length + toCopy.length + toUnlink.length > 0;
