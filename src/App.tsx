@@ -19,6 +19,7 @@ import {
   FolderItem,
   FolderCategory,
 } from "./api";
+import { Modal } from "./Modal";
 import { useCached, useConfirm } from "./hooks";
 import { SavesView } from "./SavesView";
 import { OptionsView } from "./OptionsView";
@@ -238,9 +239,9 @@ function App() {
             installations={installations}
             refresh={refresh}
             notify={notify}
-            onNew={() => setView("new")}
-            onLink={() => setView("link")}
-            onStandards={() => setView("standards")}
+            onNew={() => navigate("new")}
+            onLink={() => navigate("link")}
+            onStandards={() => navigate("standards")}
           />
         )}
         {view === "new" && (
@@ -258,7 +259,7 @@ function App() {
             installations={installations}
             notify={notify}
             onDone={refresh}
-            onStandards={() => setView("standards")}
+            onStandards={() => navigate("standards")}
           />
         )}
         {view === "standards" && (
@@ -313,7 +314,7 @@ class Crashed extends Component<{ children: ReactNode; onBack: () => void }, { e
           <button className="btn" onClick={() => this.setState({ error: null })}>
             Try again
           </button>
-          <button className="btn primary" onClick={this.props.onBack}>
+          <button className="btn primary" onClick={() => this.setState({ error: null }, this.props.onBack)}>
             Back to Installations
           </button>
         </div>
@@ -342,16 +343,22 @@ function InstallationsView({
   onStandards: () => void;
 }) {
   const [confirming, setConfirming] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [standards = [], loadStandards] = useCached<Standard[]>("standards", api.listStandards, notify);
   const [linking, setLinking] = useState<string | null>(null);
   const linkingInst = installations.find((i) => i.name === linking);
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const upgradingInst = installations.find((i) => i.name === upgrading);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const activeRename = useRef<string | null>(null);
+  function editName(name: string | null) {
+    activeRename.current = name;
+    setRenaming(name);
+  }
 
   async function rename(inst: Installation, to: string) {
-    if (renaming !== inst.name) return; // Enter already handled it before the blur
-    setRenaming(null);
+    if (activeRename.current !== inst.name) return;
+    editName(null);
     if (!to.trim() || to.trim() === inst.name) return;
     try {
       await api.renameInstallation(inst.name, to.trim());
@@ -364,17 +371,23 @@ function InstallationsView({
   }
 
   async function duplicate(inst: Installation) {
+    if (busy || hasFileOperation()) return;
     const taken = new Set(installations.map((i) => i.name.toLowerCase()));
     let to = `${inst.name} copy`;
     for (let n = 2; taken.has(to.toLowerCase()); n++) to = `${inst.name} copy ${n}`;
-    notify(`Duplicating "${inst.name}"…`);
+    const end = beginFileOperation();
+    setBusy(true);
     try {
+      notify(`Duplicating "${inst.name}"…`);
       await api.duplicateInstallation(inst.name, to);
       notify(brief(`Made "${to}" — click its name to rename it`));
       refresh();
       loadStandards();
     } catch (e) {
       notify(String(e));
+    } finally {
+      end();
+      setBusy(false);
     }
   }
 
@@ -394,18 +407,25 @@ function InstallationsView({
   }
 
   async function remove(inst: Installation) {
+    if (busy || hasFileOperation()) return;
     if (confirming !== inst.name) {
       setConfirming(inst.name);
       setTimeout(() => setConfirming((c) => (c === inst.name ? null : c)), 3000);
       return;
     }
     setConfirming(null);
+    const end = beginFileOperation();
+    setBusy(true);
     try {
       await api.deleteInstallation(inst.name, true);
       notify(`Moved "${inst.name}" to Trash`);
       refresh();
+      loadStandards();
     } catch (e) {
       notify(String(e));
+    } finally {
+      end();
+      setBusy(false);
     }
   }
 
@@ -472,7 +492,7 @@ function InstallationsView({
                   onFocus={(e) => e.target.select()}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") rename(inst, e.currentTarget.value);
-                    if (e.key === "Escape") setRenaming(null);
+                    if (e.key === "Escape") editName(null);
                   }}
                   onBlur={(e) => rename(inst, e.target.value)}
                 />
@@ -480,7 +500,7 @@ function InstallationsView({
                 <button
                   className="card-name"
                   title={`${inst.name} — click to rename`}
-                  onClick={() => setRenaming(inst.name)}
+                  onClick={() => editName(inst.name)}
                 >
                   {inst.name}
                 </button>
@@ -509,9 +529,9 @@ function InstallationsView({
                 })()}
               </button>
               <div className="card-actions">
-                <button onClick={() => api.revealPath(inst.path, false)}>Open</button>
-                <button onClick={() => setRenaming(inst.name)}>Rename</button>
-                <button title="Copy it, its mods and settings under a new name" onClick={() => duplicate(inst)}>
+                <button onClick={() => api.revealPath(inst.path, false).catch((e) => notify(String(e)))}>Open</button>
+                <button onClick={() => editName(inst.name)}>Rename</button>
+                <button title="Copy it, its mods and settings under a new name" disabled={busy} onClick={() => duplicate(inst)}>
                   Duplicate
                 </button>
                 <button onClick={() => setLinking(inst.name)}>Links</button>
@@ -520,7 +540,7 @@ function InstallationsView({
                     Upgrade
                   </button>
                 )}
-                <button className="danger" onClick={() => remove(inst)}>
+                <button className="danger" disabled={busy} onClick={() => remove(inst)}>
                   {confirming === inst.name ? "Sure?" : "Delete"}
                 </button>
               </div>
@@ -777,7 +797,7 @@ function NewInstallView({
       </header>
 
       <div className="install-layout">
-        <div className="form">
+        <fieldset className="form" disabled={!!busy} style={{ border: 0, padding: 0, margin: 0, minInlineSize: 0 }}>
           <label>
             <span>Name</span>
             <input
@@ -845,7 +865,7 @@ function NewInstallView({
               open={modsOpen}
               onToggle={(e) => setModsOpen(e.currentTarget.open)}
             >
-              <summary>
+              <summary aria-disabled={!!busy} onClick={(e) => { if (busy) e.preventDefault(); }}>
                 Mods from Modrinth
                 <span className="optional">
                   {wanted.length
@@ -896,7 +916,7 @@ function NewInstallView({
             open={packsOpen}
             onToggle={(e) => setPacksOpen(e.currentTarget.open)}
           >
-            <summary>
+            <summary aria-disabled={!!busy} onClick={(e) => { if (busy) e.preventDefault(); }}>
               With resource packs
               <span className="optional">
                 {packsOpen ? (wantedPacks.length ? `${wantedPacks.length} to add` : "on") : "optional"}
@@ -975,9 +995,9 @@ function NewInstallView({
               folder to share them here.
             </p>
           </div>
-        </div>
+        </fieldset>
 
-        <div className="form">
+        <fieldset className="form" disabled={!!busy} style={{ border: 0, padding: 0, margin: 0, minInlineSize: 0 }}>
           <div className="field">
             <span>{brief("Bring in — linked items stay in sync, copied ones become its own")}</span>
             {relevantStandards.length > 0 ? (
@@ -1069,7 +1089,7 @@ function NewInstallView({
               </p>
             )}
           </div>
-        </div>
+        </fieldset>
 
         <button className="btn primary big install-go" onClick={install} disabled={!!busy || !loaderReady}>
           {busy ?? "Install"}
@@ -1174,13 +1194,18 @@ function StandardsView({
   const [editing, setEditing] = useState<{ s: Standard; i: Installation } | null>(null);
   const [adding, setAdding] = useState<Standard | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+  const activeRename = useRef<string | null>(null);
+  function editName(name: string | null) {
+    activeRename.current = name;
+    setRenaming(name);
+  }
   // the file browser: a standard's name, null for all of them, undefined when closed
   const [viewing, setViewing] = useState<string | null | undefined>(undefined);
   const [removing, setRemoving] = useState<{ s: Standard; rels: string[] } | null>(null);
 
   async function rename(s: Standard, to: string) {
-    if (renaming !== s.name) return; // Enter already handled it before the blur
-    setRenaming(null);
+    if (activeRename.current !== s.name) return;
+    editName(null);
     if (!to.trim() || to.trim() === s.name) return;
     try {
       await api.renameStandard(s.name, to.trim());
@@ -1216,9 +1241,13 @@ function StandardsView({
     });
 
   async function openFolder() {
-    const path = await api.ensureStandardsDir();
-    await api.revealPath(path, false);
-    load();
+    try {
+      const path = await api.ensureStandardsDir();
+      await api.revealPath(path, false);
+      load();
+    } catch (e) {
+      notify(String(e));
+    }
   }
 
   return (
@@ -1270,7 +1299,7 @@ function StandardsView({
                   onFocus={(e) => e.target.select()}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") rename(s, e.currentTarget.value);
-                    if (e.key === "Escape") setRenaming(null);
+                    if (e.key === "Escape") editName(null);
                   }}
                   onBlur={(e) => rename(s, e.target.value)}
                 />
@@ -1285,11 +1314,11 @@ function StandardsView({
               <button className="btn small" onClick={() => setViewing(s.name)}>
                 Edit Files
               </button>
-              <button className="btn small" onClick={() => api.revealPath(s.path, false)}>
+              <button className="btn small" onClick={() => api.revealPath(s.path, false).catch((e) => notify(String(e)))}>
                 Open
               </button>
               {!s.builtin && (
-                <button className="btn small" onClick={() => setRenaming(s.name)}>
+                <button className="btn small" onClick={() => editName(s.name)}>
                   Rename
                 </button>
               )}
@@ -1371,6 +1400,8 @@ function LinkField({
   onResolved?: (info: LinkInfo) => void;
 }) {
   const [info, setInfo] = useState<LinkInfo | string | null>(null);
+  const resolvedRef = useRef(onResolved);
+  resolvedRef.current = onResolved;
   useEffect(() => {
     setInfo(null);
     if (!value.trim()) return;
@@ -1381,13 +1412,11 @@ function LinkField({
         .then((i) => {
           if (!current) return;
           setInfo(i);
-          onResolved?.(i);
+          resolvedRef.current?.(i);
         })
         .catch((e) => { if (current) setInfo(String(e)); });
     }, 400);
     return () => { current = false; clearTimeout(t); };
-    // onResolved changes every render; only a new link should look it up again
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
   const ok = info && typeof info !== "string" ? info : null;
@@ -1555,7 +1584,7 @@ function FolderView({
             {items ? `${items.length} items · ${formatBytes(total)}` : "measuring…"}
           </p>
         </div>
-        <button className="btn" onClick={() => api.revealPath(dir, false)} disabled={!dir}>
+        <button className="btn" onClick={() => api.revealPath(dir, false).catch((e) => notify(String(e)))} disabled={!dir}>
           Open Folder
         </button>
       </header>
@@ -1651,7 +1680,7 @@ function FolderView({
                     key={i.name}
                     className="log-row"
                     title="Show in Finder"
-                    onClick={() => api.revealPath(i.path)}
+                    onClick={() => api.revealPath(i.path).catch((e) => notify(String(e)))}
                   >
                     <span className="folder-name">
                       {i.name}
@@ -1803,21 +1832,30 @@ function LogsView({
           <h3>{day}</h3>
           <ul className="pack-list">
             {entries.map((l) => (
-              <li key={l.path} className="log-row" onClick={() => view(l)}>
-                <span className="log-time">
-                  {l.modified
-                    ? new Date(l.modified).toLocaleTimeString(undefined, {
-                        hour: "numeric",
-                        minute: "2-digit",
-                      })
-                    : ""}
-                </span>
-                <span className={`chip kind-${l.kind}`}>{l.kind}</span>
-                <span className="log-name" title={l.rel}>
-                  {l.name}
-                </span>
-                {!l.sorted && <span className="chip">unsorted</span>}
-                <span className="pack-size">{formatBytes(l.size_bytes)}</span>
+              <li key={l.path}>
+                <button
+                  className="log-row"
+                  style={{ display: "flex", width: "100%", textAlign: "left" }}
+                  onClick={(e) => {
+                    e.currentTarget.focus();
+                    view(l);
+                  }}
+                >
+                  <span className="log-time">
+                    {l.modified
+                      ? new Date(l.modified).toLocaleTimeString(undefined, {
+                          hour: "numeric",
+                          minute: "2-digit",
+                        })
+                      : ""}
+                  </span>
+                  <span className={`chip kind-${l.kind}`}>{l.kind}</span>
+                  <span className="log-name" title={l.rel}>
+                    {l.name}
+                  </span>
+                  {!l.sorted && <span className="chip">unsorted</span>}
+                  <span className="pack-size">{formatBytes(l.size_bytes)}</span>
+                </button>
               </li>
             ))}
           </ul>
@@ -1826,13 +1864,13 @@ function LogsView({
       {logs.length === 0 && <div className="empty">No logs. Squeaky clean.</div>}
 
       {open && (
-        <div className="viewer-backdrop" onClick={() => setOpen(null)}>
-          <div className="viewer" onClick={(e) => e.stopPropagation()}>
+        <Modal className="viewer-backdrop drawer-backdrop" label={open.entry.rel} onClose={() => setOpen(null)}>
+          <div className="viewer" style={{ margin: 48, height: "calc(100% - 96px)" }}>
             <div className="viewer-head">
               <span className={`chip kind-${open.entry.kind}`}>{open.entry.kind}</span>
               <code>{open.entry.rel}</code>
               <span className="viewer-actions">
-                <button className="linklike" onClick={() => api.revealPath(open.entry.path)}>
+                <button className="linklike" onClick={() => api.revealPath(open.entry.path).catch((e) => notify(String(e)))}>
                   reveal
                 </button>
                 <button className="linklike" onClick={() => setOpen(null)}>
@@ -1842,7 +1880,7 @@ function LogsView({
             </div>
             <pre className="viewer-body">{open.text || "(empty)"}</pre>
           </div>
-        </div>
+        </Modal>
       )}
     </>
   );

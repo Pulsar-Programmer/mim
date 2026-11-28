@@ -44,22 +44,27 @@ export function useCached<T>(
 /** Two-click guard: first click arms `key` for 3s, the second runs it. */
 export function useConfirm(notify: (m: string) => void, after?: () => void) {
   const [armed, setArmed] = useState<{ key: string } | null>(null);
+  const running = useRef(false);
   function disarm(key: string) {
     setArmed((current) => (current?.key === key ? null : current));
   }
   async function confirm(key: string, run: () => string | void | Promise<string | void>) {
+    if (running.current) return;
     if (armed?.key !== key) {
       const next = { key };
       setArmed(next);
       setTimeout(() => setArmed((current) => (current === next ? null : current)), 3000);
       return;
     }
+    running.current = true;
     setArmed(null);
     try {
       const message = await run();
       if (message !== undefined) notify(message);
     } catch (e) {
       notify(String(e));
+    } finally {
+      running.current = false;
     }
     after?.();
   }

@@ -29,22 +29,25 @@ export function AddToStandard({
   const [drafts, setDrafts] = useState<Record<string, ResolveDraft>>({});
 
   useEffect(() => {
+    let current = true;
     setItems(null);
     setWant(new Set());
     setClash([]);
     setDrafts({});
     api
       .listItems(from || null)
-      .then(setItems)
+      .then((items) => { if (current) setItems(items); })
       .catch((e) => {
+        if (!current) return;
         notify(String(e));
         setItems([]);
       });
+    return () => { current = false; };
     // notify can change identity between renders; only a new source should reload
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from]);
 
-  const have = useMemo(() => new Set(std.entries.map((e) => e.name)), [std]);
+  const have = useMemo(() => new Set(std.entries.filter((e) => !e.missing && e.scope === "global").map((e) => e.name)), [std]);
   const shown = (items ?? []).filter(([n]) => !have.has(n) && n.toLowerCase().includes(find.toLowerCase()));
   const path = typed.trim().replace(/^\/+|\/+$/g, "");
   const names = [...want, ...(path && !want.has(path) ? [path] : [])];
@@ -150,7 +153,7 @@ export function AddToStandard({
               setClash([]);
               setDrafts({});
             }}
-            onKeyDown={(e) => e.key === "Enter" && add()}
+            onKeyDown={(e) => e.key === "Enter" && add(allResolved)}
           />
         </label>
 

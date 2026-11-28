@@ -197,6 +197,9 @@ export function LinkWizard({
     const id = ++scanId.current; // a later Compare wins over a slow earlier one
     setStep("compare");
     setScan(null);
+    setFind("");
+    setAttention(false);
+    setToggledDirs(new Set());
     setArmed(false);
     setWholeDirs(new Set());
     // choices point at versions by position: a new scan's versions differ
@@ -806,6 +809,7 @@ export function LinkWizard({
               <FolderDetail l={focused} picked={pickedList} how={howOf(focused)} onHow={(m) => setHowFor([focused], m)} />
             ) : (
               <FileDetail
+                key={focused.dest}
                 l={focused}
                 versions={versionsOf(focused)}
                 keeper={keeper(focused)}

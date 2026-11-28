@@ -421,7 +421,12 @@ let fileOperations = 0;
 /** Keep a long-running flow alive when the user tries to navigate away. */
 export function beginFileOperation() {
   fileOperations++;
-  return () => { fileOperations--; };
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    fileOperations--;
+  };
 }
 
 export const hasFileOperation = () => fileOperations > 0;

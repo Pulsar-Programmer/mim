@@ -100,9 +100,11 @@ export function LinkEditor({
   const covered = (r: string) => [...want].some((a) => under(r, a));
 
   useEffect(() => {
+    let current = true;
     api
       .linkStates(std.name, inst.name, rels)
       .then((list) => {
+        if (!current) return;
         setStates(Object.fromEntries(rels.map((r, k) => [r, list[k]])));
         const linked = new Set<string>();
         const names: Record<string, string> = {};
@@ -119,9 +121,11 @@ export function LinkEditor({
         setWant(new Set(linked.size ? linked : rels.filter((_, k) => list[k].state !== "own")));
       })
       .catch((e) => {
+        if (!current) return;
         notify(String(e));
         onClose();
       });
+    return () => { current = false; };
     // only on open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -195,10 +199,11 @@ export function LinkEditor({
       // first, so links and copies below carry the resolved version
       await api.writeMerged(...draftList.map(([, d]) => d));
       let renamed: string[] = [];
-      if (merge.length) renamed = await api.mergeShared(inst.name, merge.map((r) => r.split("/")[1]));
+      if (merge.length) renamed = await api.mergeShared(inst.name, merge.map(nameOf));
       // before linking, so a folder link can give way to links inside it
       if (toUnlink.length) await api.unlinkStandard(std.name, inst.name, keep, toUnlink);
-      if (toLink.length) await api.linkStandard(std.name, inst.name, toLink, true);
+      const directLinks = toLink.filter((r) => !merge.includes(r));
+      if (directLinks.length) await api.linkStandard(std.name, inst.name, directLinks, true);
       if (toCopy.length) await api.copyStandard(std.name, inst.name, toCopy);
       notify(
         [
@@ -441,7 +446,7 @@ export function LinkEditor({
               {rels.length === 0 ? (
                 <p className="le-empty">
                   {std.name} has nothing yet —{" "}
-                  <button className="linklike" onClick={() => api.revealPath(std.path, false)}>
+                  <button className="linklike" onClick={() => api.revealPath(std.path, false).catch((e) => notify(String(e)))}>
                     open it
                   </button>{" "}
                   and drop files in.

@@ -285,13 +285,13 @@ export function ResolveDialog({
           </option>
         ))}
       </select>
-      {cmp?.mergeable && rows.length > 1 && (
+      {cmp?.mergeable && (rows.length > 1 || lists.size > 0) && (
         <button
           className="linklike"
           onClick={() => {
             setChoice({ ...choice, ...Object.fromEntries(rows.map((k) => [k, at])) });
-            const items = [...lists.values()].flat().filter((it) => (at ? it.b : it.a));
-            setItemChoice({ ...itemChoice, ...Object.fromEntries(items.map((it) => [it.id, at])) });
+            const items = [...lists.values()].flat();
+            setItemChoice({ ...itemChoice, ...Object.fromEntries(items.map((it) => [it.id, (at ? it.b : it.a) ? at : null])) });
           }}
         >
           use all
