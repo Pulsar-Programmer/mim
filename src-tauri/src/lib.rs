@@ -6339,6 +6339,36 @@ async fn upgrade_in(installation: &str, game: &str, remove: &[String], keep: &[S
     Ok(report)
 }
 
+/// Switches an installation to another build of the loader it already runs,
+/// on the same game version. Mods stay as they are.
+#[tauri::command]
+async fn set_loader_version(app: tauri::AppHandle, installation: String, version: String) -> CmdResult<String> {
+    let _profiles = PROFILE_WRITES.lock().await;
+    set_loader_in(&installation, version, &Progress::new(Some(app))).await
+}
+
+async fn set_loader_in(installation: &str, version: String, p: &Progress) -> CmdResult<String> {
+    launcher_closed()?;
+    let (dir, game, loader) = inst_target(installation)?;
+    if loader == "vanilla" {
+        return Err("Vanilla has no mod loader to change".into());
+    }
+    let version_id = install_loader(&loader, &game, Some(version), p).await?;
+    launcher_closed()?;
+    let here = canon(&dir);
+    let mut profiles = read_profiles()?;
+    for profile in profiles["profiles"].as_object_mut().into_iter().flat_map(|m| m.values_mut())
+        .filter(|profile| profile_dir(&mc_dir(), profile) == here)
+    {
+        if profile["lastVersionId"].as_str().map(parse_version_id) != Some((loader.clone(), game.clone())) {
+            return Err("The launcher profile changed while the loader installed. Try again.".into());
+        }
+        profile["lastVersionId"] = json!(version_id);
+    }
+    write_profiles(&profiles)?;
+    Ok(version_id)
+}
+
 /// Moves every old jar into `replaced`, then every staged jar into `mods`.
 /// All or nothing; returns the moves so a later failure can undo them.
 #[cfg(test)]
@@ -8546,6 +8576,23 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    // hits Fabric in a temp folder: cargo test loader_switch_e2e -- --ignored
+    #[test]
+    #[ignore]
+    fn loader_switch_e2e() {
+        let root = std::env::temp_dir().join(format!("mim-loader-{}", uuid::Uuid::new_v4()));
+        let inst = root.join("installations/Old");
+        fs::create_dir_all(&inst).unwrap();
+        let profile = json!({"profiles": {"t": {"gameDir": inst.to_string_lossy(), "lastVersionId": "fabric-loader-0.16.14-1.20.1"}}});
+        fs::write(root.join("launcher_profiles.json"), profile.to_string()).unwrap();
+        TEST_MC_DIR.with(|d| *d.borrow_mut() = Some(root.clone()));
+        let id = tauri::async_runtime::block_on(set_loader_in("Old", "0.16.10".into(), &Progress::new(None))).unwrap();
+        assert_eq!(id, "fabric-loader-0.16.10-1.20.1");
+        assert!(root.join("versions").join(&id).join(format!("{id}.json")).is_file());
+        assert_eq!(read_profiles().unwrap()["profiles"]["t"]["lastVersionId"], id);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn rename_follows_everywhere() {
         let root = std::env::temp_dir().join(format!("mim-rn-{}", uuid::Uuid::new_v4()));
@@ -9612,6 +9659,7 @@ pub fn run() {
             update_mods,
             scan_upgrade,
             upgrade_installation,
+            set_loader_version,
             list_config,
             read_config,
             write_config,

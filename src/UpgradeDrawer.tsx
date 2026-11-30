@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, ImportReport, Installation, UpgradeMod, UpgradeScan, UpgradeTarget } from "./api";
+import { api, ImportReport, Installation, Loader, LoaderVersion, UpgradeMod, UpgradeScan, UpgradeTarget } from "./api";
 import { Drawer } from "./Modal";
 import { Avatar } from "./Places";
 import { ProgressBar, useProgress } from "./Progress";
 import { brief } from "./settings";
 
 const LOADER: Record<string, string> = { fabric: "Fabric", forge: "Forge", neoforge: "NeoForge" };
+
+/** "fabric-loader-0.16.5-1.21.1", "1.20.1-forge-47.2.0", "neoforge-21.1.77" -> the loader's own version */
+const loaderBuild = (id: string | null) =>
+  id?.match(/^fabric-loader-([^-]+)-/)?.[1] ?? id?.match(/-forge-(.+)$/)?.[1] ?? id?.match(/^neoforge-(.+)$/)?.[1];
 
 const fits = (t: UpgradeTarget) => t.loader_ok && t.missing.length === 0;
 
@@ -15,7 +19,7 @@ function bestTarget(targets: UpgradeTarget[]) {
   return ok.find(fits) ?? [...ok].sort((a, b) => a.missing.length - b.missing.length)[0];
 }
 
-/** Moves one installation, loader and mods, to a newer Minecraft. */
+/** Switches an installation's loader build, or moves it, loader and mods, to a newer Minecraft. */
 export function UpgradeDrawer({
   sidebarToggle,
   inst,
@@ -36,7 +40,37 @@ export function UpgradeDrawer({
   const [keep, setKeep] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<{ r: ImportReport; kept: number } | null>(null);
-  const progress = useProgress(!scan || busy);
+  const [switching, setSwitching] = useState(false);
+  const progress = useProgress(!scan || busy || switching);
+  const [loaders, setLoaders] = useState<LoaderVersion[] | null>(null);
+  const [loaderPick, setLoaderPick] = useState("");
+  const currentBuild = loaderBuild(inst.version_id);
+  const hasLoader = !!inst.game_version && !!inst.loader && inst.loader !== "vanilla";
+
+  useEffect(() => {
+    if (!hasLoader) return;
+    let live = true;
+    setLoaders(null);
+    api
+      .listLoaderVersions(inst.loader as Loader, inst.game_version!)
+      .then((l) => { if (live) setLoaders(l); })
+      .catch((e) => { if (live) notify(String(e)); });
+    return () => { live = false; };
+  }, [hasLoader, inst.loader, inst.game_version, notify]);
+
+  useEffect(() => setLoaderPick(currentBuild ?? ""), [currentBuild]);
+
+  async function switchLoader() {
+    setSwitching(true);
+    try {
+      await api.setLoaderVersion(inst.name, loaderPick);
+      notify(`${inst.name} now runs ${loaderName} ${loaderPick}`);
+      onChanged();
+    } catch (e) {
+      notify(String(e));
+    }
+    setSwitching(false);
+  }
 
   useEffect(() => {
     let live = true;
@@ -58,7 +92,7 @@ export function UpgradeDrawer({
 
   const target = scan?.targets.find((t) => t.game === pick);
   const best = scan && bestTarget(scan.targets);
-  const loaderName = LOADER[scan?.loader ?? ""] ?? scan?.loader;
+  const loaderName = LOADER[inst.loader ?? ""] ?? inst.loader;
 
   const groups = useMemo(() => {
     if (!scan || !target) return null;
@@ -121,20 +155,59 @@ export function UpgradeDrawer({
     );
 
   return (
-    <Drawer sidebarToggle={sidebarToggle} className="up-drawer" label={`Upgrade ${inst.name}`} locked={busy} onClose={onClose}>
+    <Drawer sidebarToggle={sidebarToggle} className="up-drawer" label={`${inst.name} version`} locked={busy || switching} onClose={onClose}>
       <div className="drawer-hero">
         <Avatar inst={inst} />
         <div className="links-title">
-          <h2 className="drawer-title">Upgrade {inst.name}</h2>
+          <h2 className="drawer-title">{inst.name} version</h2>
           <span className="place-sub">
             {[inst.game_version, inst.loader].filter(Boolean).join(" · ")}
             {inst.mods_count > 0 && ` · ${inst.mods_count} mods`}
           </span>
         </div>
-        <button className="linklike drawer-close" disabled={busy} onClick={onClose}>
+        <button className="linklike drawer-close" disabled={busy || switching} onClick={onClose}>
           close
         </button>
       </div>
+
+      {hasLoader && !done && (
+        <div className="up-group up-loader">
+          <h3 className="drawer-h">{loaderName} version</h3>
+          {switching ? (
+            <ProgressBar p={progress} fallback={`Installing ${loaderName} ${loaderPick}…`} />
+          ) : (
+            <div className="row-inline">
+              <select
+                aria-label={`${loaderName} version`}
+                value={loaderPick}
+                disabled={busy || !loaders?.length}
+                onChange={(e) => setLoaderPick(e.target.value)}
+              >
+                {!loaders && <option value={loaderPick}>{currentBuild ?? "Loading…"}</option>}
+                {loaders?.length === 0 && <option value="">no builds for {inst.game_version}</option>}
+                {loaders?.map((l) => (
+                  <option key={l.version} value={l.version}>
+                    {l.version}
+                    {l.version === currentBuild
+                      ? " (current)"
+                      : inst.loader === "forge"
+                        ? l.stable ? " (recommended)" : ""
+                        : l.stable ? "" : " (beta)"}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn"
+                disabled={busy || !loaderPick || loaderPick === currentBuild}
+                onClick={switchLoader}
+              >
+                Switch
+              </button>
+            </div>
+          )}
+          <p className="hint">{brief(`Stays on ${inst.game_version}; mods are left as they are.`)}</p>
+        </div>
+      )}
 
       {done ? (
         <div className="lw-done">
@@ -244,7 +317,7 @@ export function UpgradeDrawer({
                 <button className="btn ghost" onClick={onClose}>
                   Cancel
                 </button>
-                <button className="btn primary" disabled={!target} onClick={upgrade}>
+                <button className="btn primary" disabled={!target || switching} onClick={upgrade}>
                   Upgrade to {pick ?? "…"}
                 </button>
               </>

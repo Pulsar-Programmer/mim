@@ -541,8 +541,8 @@ function InstallationsView({
                 </button>
                 <button onClick={() => setLinking(inst.name)}>Links</button>
                 {inst.registered && (
-                  <button title="Move it and its mods to a newer Minecraft" onClick={() => setUpgrading(inst.name)}>
-                    Upgrade
+                  <button title="Change its loader version, or move it and its mods to a newer Minecraft" onClick={() => setUpgrading(inst.name)}>
+                    Version
                   </button>
                 )}
                 <button className="danger" disabled={busy} onClick={() => remove(inst)}>

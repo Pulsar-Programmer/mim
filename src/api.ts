@@ -568,6 +568,9 @@ export const api = {
   /** added: mods swapped for their new build · skipped: the `remove` ones, now in the Trash */
   upgradeInstallation: (installation: string, game: string, remove: string[], keep: string[], revision: string) =>
     fileOperation<ImportReport>("upgrade_installation", { installation, game, remove, keep, revision }),
+  /** another build of the same loader, same game version; returns the new launcher version id */
+  setLoaderVersion: (installation: string, version: string) =>
+    fileOperation<string>("set_loader_version", { installation, version }),
   listScreenshots: () => invoke<Screenshot[]>("list_screenshots"),
   listShaders: (installation: string | null) => invoke<ShaderList>("list_shaders", { installation }),
   setShader: (installation: string | null, file: string | null) =>
